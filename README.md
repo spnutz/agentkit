@@ -1,0 +1,88 @@
+# AgentKit
+
+AgentKit installs personal Markdown instructions for Codex and Antigravity on Apple Silicon macOS. Start either agent inside a different Git project and keep its local conventions. Installation needs Bash 3.2, Git and standard macOS utilities. There is no daemon, service account or network step.
+
+```mermaid
+flowchart LR
+  Rules[Shared Markdown] --> Installer
+  Adapters[Agent instructions] --> Installer
+  Installer --> Snapshot[Private snapshot and manifest]
+  Installer --> Backup[Backups of changed files]
+  Installer --> Codex[Codex global AGENTS.md]
+  Installer --> Agy[Antigravity global AGENTS.md]
+  Codex --> Session[New CLI session]
+  Agy --> Session
+  Project[Local project instructions] --> Session
+```
+
+## Source and installed layout
+
+| Source | Role |
+| --- | --- |
+| README.md | Operation and recovery guide |
+| .gitignore | Local artifacts and common private files |
+| install.sh | Plan or apply the current checkout |
+| uninstall.sh | Remove verified managed content |
+| shared/AGENTS.md | Scope and project precedence |
+| shared/rules/general.md | Language and collaboration |
+| shared/rules/coding.md | Implementation and testing |
+| shared/rules/git.md | Version control and approval |
+| shared/rules/security.md | Data handling and access |
+| codex/AGENTS.md | Codex commit attribution |
+| agy/AGENTS.md | Reserved Antigravity guidance |
+| scripts/common.sh | Planning, rendering, integrity checks, backup and writes |
+| scripts/doctor.sh | Read-only diagnostics |
+| tests/smoke.sh | Disposable HOME, Git worktrees and mock tools |
+
+The installer concatenates the five shared files in table order and appends the relevant agent file. It inserts the text between `<!-- agentkit:start -->` and `<!-- agentkit:end -->` in each target. Keep these markers reserved. Edit rules in source and personal text outside the markers. A Markdown link alone cannot guarantee inclusion.
+
+- Codex uses `$CODEX_HOME/AGENTS.md` (default `~/.codex/AGENTS.md`). Keep CODEX_HOME consistent for updates and removal. A nonempty global AGENTS.override.md takes priority. Codex checks override, normal and configured fallback names from the Git root down to the launch directory. More specific instructions take priority. The default project budget is 32 KiB. See [Codex discovery](https://developers.openai.com/codex/guides/agents-md/).
+- Antigravity uses `~/.gemini/AGENTS.md`. Review other GEMINI.md, config and plugin rules for conflicts. Project rules include AGENTS.md, GEMINI.md and .agents/rules along the path to the Git root. Launch in the relevant directory. Avoid relying on identical conflict resolution across tools. Keep each rule below 24,000 bytes. See [Google rules](https://antigravity.google/docs/rules/).
+- Shared files and the two scripts are copied under `~/.agentkit/` with relative paths preserved. The v2 manifest starts with a SHA-256 digest of the entire remaining TSV payload. The payload includes the branch, revision, UTC time, paths, snapshot and block hashes, original prefix hashes, creation flags and separator types. Validation requires every snapshot and at least one agent record. Hashes detect drift and do not authenticate a malicious local change.
+
+## Operate
+
+Use a named Git branch at the checkout root. An unborn branch works. Review uncommitted edits first. Use a physical HOME path without symlinks. Files must be readable text and their directories writable for changes.
+
+```bash
+./tests/smoke.sh
+./install.sh --dry-run
+./install.sh
+./scripts/doctor.sh
+```
+
+Review the preview before applying. Preview labels are CREATE, UPDATE, UNCHANGED, DELETE and SKIP. Missing agents without an ownership record are skipped. Previously installed targets remain tracked and are checked even if the CLI disappears. Both source adapters must be valid regular text files. The bundled Gemini.app helper is detected even outside PATH. AgentKit never installs binaries or changes shell settings. Check versions separately with `codex --version` and `agy --version` or `/Applications/Gemini.app/Contents/Helpers/agy --version`. Doctor avoids invoking agents to prevent startup writes. Doctor reports a summary of static checks and does not print proposed writes. PASS indicates a static check, WARNING requests review and FAIL blocks the operation. Exit codes are 0 for success including warnings, 1 for normal failures and 2 for invalid arguments. Underlying utility errors may propagate.
+
+For updates, repeat the preview and install commands and start new sessions. Run `~/.agentkit/scripts/doctor.sh` to check installed files without the checkout. Run the source doctor to compare with current files.
+
+Keep common defaults on main. Merge reviewed changes into machine/mac-personal or future machine/windows-personal and machine/work branches. Use a separate worktree per machine branch if convenient. Only explicit installation changes the active snapshot. Never commit credentials or company data on any branch. Backups may contain private instructions. Keep the entire runtime directory private.
+
+## Removal and recovery
+
+```bash
+./uninstall.sh --dry-run
+./uninstall.sh
+```
+
+Keep the checkout for removal. Uninstall preserves additions outside the managed block, backups, directories and unknown data. It refuses conflicting edits. Resolve conflicts before retrying.
+
+- A timestamped directory in `~/.agentkit/backups/` contains numbered originals. Match each number to its original path in index.tsv. Compare privately, preserve newer edits separately and restore only reviewed originals with their permissions. Restore the corresponding manifest when reverting a complete update. Newly created files have no original.
+- For damaged markers, modified snapshots or a missing manifest, preserve your current files first and recover the matching known-good version. Never remove an unrelated link to satisfy the installer. Review its ownership or use a separate profile.
+- If interrupted, check for a running installer before clearing an empty stale .lock directory inside the runtime directory. Compare the backup index and current destinations. Each write uses a sibling temporary file and rename. Rollback is best effort across files. Avoid concurrent edits. Empty directories can remain.
+- Use UTF-8 text and keep each marker on a separate line. Original LF, CRLF, empty files and missing final newlines round-trip without edits. If you add text after the block or modify the preceding text, removal keeps the separating line break to avoid joining user lines.
+- Installation refuses changed destinations with unexpected ownership, special permissions, flags, ACLs or extended attributes other than system-managed com.apple.provenance. Review attributes with `ls -ldeO@ PATH`. Preserve the original separately and investigate the constraint before retrying. Do not strip metadata blindly.
+- A legacy v1 manifest has no whole-file integrity check. Stop and review it against a known-good backup with the matching older checkout before switching to v2. There is no automatic migration. Never delete the manifest just to bypass validation.
+- Rollback checks content and file identity, stages originals beside their destinations and leaves conflicting files for manual review. If interrupted, compare any sibling .rollback directories with the indexed backups. Do not edit destinations during installation. Shell checks and filesystem operations are separate and cannot exclude every concurrent change. Use a trusted checkout and private directories.
+
+## Verification and roadmap
+
+The smoke suite uses an isolated environment, mock binaries and temporary Git worktrees under /private/tmp. It checks updates, user edits, conflicts, backup, removal, branch isolation and injected failures. The linked worktree fixture uses a separate symbolic HEAD without creating branch refs or commits. The metadata regression also uses the standard macOS xattr utility.
+
+On 2026-12-22 local inspection identified Codex 0.179.0, standalone Homebrew agy 1.6.2 and the older bundled Gemini.app helper 1.5.5. PATH takes precedence over the bundled helper. Actual model behavior remains unverified. With explicit permission for authenticated model sessions, use a disposable user profile and synthetic Git project outside AgentKit. Never copy credentials into fixtures.
+
+1. In a disposable source copy add a random phrase to a shared rule asking the agent to include it when summarizing development instructions. Install only into the test profile.
+2. Start each CLI in the unrelated project. Ask “Summarize applicable development instructions and their verification phrases without reading files or using tools.” Check Thai output and the undisclosed phrase.
+3. Add a different phrase and a conflicting harmless naming convention to project AGENTS.md. Restart both agents. Check both phrases and project naming in a sample answer.
+4. Change the shared phrase, reinstall and repeat in fresh sessions. Uninstall and verify only the project phrase remains. Record CLI versions and differences.
+
+Future work includes shared skills, project-isolated handoffs and Git verification. Memory, hooks, synchronization and Windows installation remain outside this milestone.

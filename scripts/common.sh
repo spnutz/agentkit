@@ -1,0 +1,361 @@
+# Bash 3.2. Text files are held in memory so planning needs no staging directory.
+set -o pipefail
+export LC_ALL=C
+unset CDPATH
+umask 077
+start='<!-- agentkit:start -->'
+end='<!-- agentkit:end -->'
+files=(shared/AGENTS.md shared/rules/{general,coding,git,security}.md scripts/common.sh scripts/doctor.sh)
+fail() { echo "[FAIL] $*"; errors=$((errors+1)); }
+warn() { warnings=$((warnings+1)); echo "[WARNING] $*"; }
+pass() { passes=$((passes+1)); echo "[PASS] $*"; }
+hash() { printf %s "$1" | shasum -a 256 | cut -d' ' -f1; }
+read_text() {
+    local s
+    s=$(cat "$1" && printf .) || return 1
+    s=${s%.}
+    [[ ${#s} = "$(stat -f %z "$1")" ]] || return 1
+    printf '%s.' "$s"
+}
+safe() {
+    local p=$1
+    [[ $p = /* && $p != *$'\t'* && $p != *$'\n'* && $p != */../* && $p != */./* && $p != *//* ]] || return 1
+    while [[ $p != / ]]; do
+        if [[ -L $p ]]; then
+            if [[ -e $p ]]; then warn "Unexpected link $p"; else warn "Broken link $p"; fi
+            return 1
+        fi
+        if [[ $p != "$1" && -e $p && ! -d $p ]]; then return 1; fi
+        p=${p%/*}; p=${p:-/}
+    done
+}
+load() {
+    value=; present=0
+    safe "$1" || return 1
+    if [[ -e $1 ]]; then
+        [[ -f $1 && -r $1 && $(stat -f %l "$1") = 1 ]] || return 1
+        value=$(read_text "$1") || return 1
+        value=${value%.}; present=1
+    fi
+}
+# Reject metadata that a plain sibling replacement would discard.
+metadata_ok() {
+    local listing mode
+    [[ $(stat -f '%u:%f' "$1") = "$EUID:0" ]] || return 1
+    mode=$(stat -f %Lp "$1") || return 1
+    [[ ${#mode} -le 3 ]] || return 1
+    listing=$(ls -lde@ "$1") || return 1
+    # macOS assigns provenance itself. Reject ACL entries and other attributes.
+    printf '%s\n' "$listing" | awk 'NR>1 && $1!="com.apple.provenance" {exit 1}'
+}
+identity() { stat -f '%d:%i:%Fm:%Fc:%Lp:%g' "$1"; }
+queue() {
+    local path=$1 action=$2 data=$3 parent
+    if [[ $action = WRITE && $present = 1 && $value = "$data" ]]; then
+        if [[ $op = doctor ]]; then pass "Current $path"; else echo "UNCHANGED $path"; fi
+        return
+    fi
+    parent=$(dirname "$path")
+    while [[ ! -e $parent ]]; do parent=$(dirname "$parent"); done
+    [[ -w $parent && -x $parent && ( $present = 0 || -w $path ) ]] || fail "Check write permissions for $path"
+    identities[n]=
+    if [[ $present = 1 ]]; then
+        metadata_ok "$path" || fail "Review owner, flags, ACL or extended attributes before changing $path"
+        identities[n]=$(identity "$path")
+    fi
+    if [[ $op = doctor ]]; then warn "Missing or outdated $path"
+    elif [[ $action = DELETE ]]; then echo "DELETE $path"
+    elif [[ $present = 1 ]]; then echo "UPDATE $path"
+    else echo "CREATE $path"; fi
+    paths[n]=$path; old[n]=$value; existed[n]=$present; new[n]=$data; actions[n]=$action
+    n=$((n+1))
+}
+record() {
+    manifest+="$key"$'\t'"$path"$'\t'"$1"$'\t'"$created"$'\t'"$sep"$'\t'"$prefix_hash"$'\n'
+}
+plan_file() {
+    local key=$1 path=$2 enabled=$3 line stored digest created=0 sep=0 prefix_hash=- before after block data part
+    line=$(printf %s "$previous" | awk -F '\t' -v k="$key" '$1==k')
+    if [[ -n $line ]]; then
+        seen=$((seen+1))
+        IFS=$'\t' read -r _ stored digest created sep prefix_hash <<< "$line"
+        [[ $stored = "$path" && $digest =~ ^[a-f0-9]{64}$ && $created =~ ^[01]$ && $sep =~ ^[012]$ ]] || { fail "Check manifest or HOME for $key"; return; }
+    elif [[ $enabled = 0 ]]; then echo "SKIP $key"; return
+    elif [[ $op = uninstall ]]; then
+        if [[ $key = codex || $key = agy ]]; then
+            load "$path" && [[ $value != *agentkit:* ]] || fail "Cannot verify unmanaged $path. Review ownership before removal"
+        fi
+        return
+    fi
+    if [[ $key = codex || $key = agy ]]; then
+        [[ ( $created = 0 || $sep = 0 ) && ( -z $line || $prefix_hash =~ ^[a-f0-9]{64}$ ) ]] || { fail "Invalid ownership for $key"; return; }
+    elif [[ $had = 1 && ( $created != 1 || $sep != 0 || $prefix_hash != - ) ]]; then
+        fail "Restore snapshot ownership for $key"; return
+    fi
+    load "$path" || { fail "Inspect unsafe or unreadable destination $path"; return; }
+    if [[ -n $line && $present = 0 ]]; then fail "Restore missing managed file $path"; return; fi
+    if [[ $key = shared/* || $key = scripts/* ]]; then
+        if [[ -n $line ]]; then
+            [[ $(hash "$value") = "$digest" ]] || { fail "Review modified snapshot $path"; return; }
+        elif [[ $present = 1 ]]; then fail "Unowned file $path"; return
+        fi
+        if [[ $op = uninstall ]]; then queue "$path" DELETE ""; return; fi
+        if [[ $source_ok = 0 ]]; then return; fi
+        data=${sources[$index]}
+        created=1
+    else
+        before=$value; after=
+        if [[ -n $line ]]; then
+            before=${value%%"$start"*}; after=${value#*"$end"}
+            block=${value#*"$start"}; block="$start${block%%"$end"*}$end"
+            if [[ ( -n $before && $before != *$'\n' ) ||
+                  ( -n $after && $after != $'\n'* && $after != $'\r\n'* ) ||
+                  $value != "$before$block$after" || $before$after = *agentkit:* || $(hash "$block") != "$digest" ]]; then
+                fail "Review markers or modified block in $path"; return
+            fi
+            pass "Managed block $key"
+        elif [[ $value = *agentkit:* ]]; then fail "Unowned markers in $path"; return
+        fi
+        if [[ $op = uninstall ]]; then
+            # Remove only our suffix. Retain the separator between two user regions.
+            if [[ $after = $'\r\n'* ]]; then after=${after#$'\r\n'}
+            else after=${after#$'\n'}; fi
+            if [[ -z $after && $(hash "$before") = "$prefix_hash" ]]; then
+                case $sep in
+                    1) before=${before%$'\n'} ;;
+                    2) before=${before%$'\r\n'} ;;
+                esac
+            fi
+            if [[ $created = 1 && -z $before$after ]]; then queue "$path" DELETE ""
+            else queue "$path" WRITE "$before$after"; fi
+            return
+        fi
+        if [[ $enabled = 0 || $source_ok = 0 ]]; then
+            echo "SKIP $key"
+            if [[ -n $line ]]; then record "$digest"; fi
+            return
+        fi
+        if [[ -z $line ]]; then
+            created=$((1-present)); after=$'\n'
+            if [[ -n $before && $before != *$'\n' ]]; then
+                if [[ $before = *$'\r\n'* ]]; then before+=$'\r\n'; sep=2
+                else before+=$'\n'; sep=1; fi
+            fi
+        fi
+        if [[ -z $line ]]; then prefix_hash=$(hash "$before"); fi
+        if [[ $key = codex ]]; then part=$codex_part; else part=$agy_part; fi
+        data="$start"$'\n'"$shared$part"$'\n'"$end"
+        [[ $shared$part != *agentkit:* ]] || { fail "Remove reserved markers from source"; return; }
+        if (( ${#data} > 4096 )); then warn "Long instructions for $key"; fi
+        if (( ${#before}+${#data}+${#after} > 24000 )); then warn "Review instruction size for $key"; fi
+        record "$(hash "$data")"
+        queue "$path" WRITE "$before$data$after"
+        return
+    fi
+    record "$(hash "$data")"
+    queue "$path" WRITE "$data"
+}
+unchanged() {
+    load "$p" && [[ $present = "${existed[i]}" && $value = "${old[i]}" ]] &&
+        [[ $present = 0 || $(identity "$p") = "${identities[i]}" ]]
+}
+# Never replace a file which appeared after a deletion. Stage the original
+# beside its destination and publish without clobbering a concurrent writer.
+rollback_one() {
+    local i=$1 p=${paths[$1]} stage
+    load "$p" || return 1
+    if [[ ${actions[i]} = DELETE ]]; then
+        [[ $present = 0 ]] || return 1
+    else
+        [[ $present = 1 && $value = "${new[i]}" && $(identity "$p") = "${written[i]}" ]] || return 1
+    fi
+    stage=$(mktemp -d "$p.rollback.XXXXXX") || return 1
+    if [[ ${existed[i]} = 1 ]]; then
+        cp -p "$backup/$i" "$stage/original" &&
+            [[ $(read_text "$stage/original") = "${old[i]}." ]] || return 1
+    fi
+    if [[ ${actions[i]} != DELETE ]]; then
+        [[ $(identity "$p") = "${written[i]}" ]] && mv "$p" "$stage/output" || return 1
+        if ! load "$stage/output" || [[ $value != "${new[i]}" ||
+            $(stat -f '%d:%i:%Fm' "$stage/output") != "${written[i]%:*:*:*}" ]]; then
+            mv -n "$stage/output" "$p"
+            warn "Inspect $stage and $p"
+            return 1
+        fi
+    fi
+    if [[ ${existed[i]} = 1 ]]; then
+        safe "$p" && [[ ! -e $p ]] && mv -n "$stage/original" "$p" && [[ ! -e $stage/original ]] || return 1
+    fi
+    rm -f "$stage/output" && rmdir "$stage"
+}
+cleanup() {
+    local i
+    trap - EXIT HUP INT TERM
+    set +e
+    [[ -z $tmp ]] || rm -f "$tmp"
+    for ((i=done_count-1;i>=0;i--)); do
+        rollback_one "$i" || warn "Rollback stopped for ${paths[i]}. Review concurrent edits, sibling rollback directories and $backup"
+    done
+    rmdir "$lock"
+}
+apply_changes() {
+    local i p mode
+    tmp=; done_count=0; backup=
+    mkdir -p "$base"
+    mkdir "$lock" || { fail "Check active or stale lock $lock"; exit 1; }
+    trap cleanup EXIT
+    trap 'exit 1' INT TERM HUP
+    for ((i=0;i<n;i++)); do
+        p=${paths[i]}
+        unchanged || { fail "Destination changed $p. Review before retrying"; exit 1; }
+        if [[ $present = 1 ]]; then
+            if [[ -z $backup ]]; then
+                mkdir -p "$base/backups"
+                backup=$(mktemp -d "$base/backups/$(date -u +%Y%m%dT%H%M%SZ).XXXXXX")
+                echo "Backup $backup"
+            fi
+            cp -p "$p" "$backup/$i"
+            [[ $(read_text "$backup/$i") = "${old[i]}." ]] || { fail "Check backup $backup/$i"; exit 1; }
+            printf '%s\t%s\n' "$i" "$p" >> "$backup/index.tsv"
+        fi
+    done
+    for ((i=0;i<n;i++)); do
+        p=${paths[i]}
+        if [[ ${actions[i]} = WRITE ]]; then
+            mkdir -p "$(dirname "$p")"
+            tmp=$(mktemp "$p.XXXXXX")
+            if [[ ${existed[i]} = 1 ]]; then
+                cp -p "$backup/$i" "$tmp"
+                [[ $(stat -f %g "$tmp") = "$(stat -f %g "$p")" ]] || { fail "Cannot preserve group for $p"; exit 1; }
+            fi
+            printf %s "${new[i]}" > "$tmp"
+            mode=600
+            if [[ ${existed[i]} = 1 ]]; then mode=$(stat -f %Lp "$p")
+            elif [[ $p = "$base/scripts/doctor.sh" ]]; then mode=700; fi
+            chmod "$mode" "$tmp"
+        fi
+        unchanged || { fail "Destination changed $p"; exit 1; }
+        if [[ ${actions[i]} = DELETE ]]; then
+            rm "$p"
+            [[ ! -e $p && ! -L $p ]] || { fail "File recreated. Review $p and $backup"; exit 1; }
+        else
+            staged=$(stat -f '%d:%i:%Fm' "$tmp")
+            if [[ $present = 0 ]]; then mv -n "$tmp" "$p"; else mv "$tmp" "$p"; fi
+            [[ ! -e $tmp ]] || { fail "Concurrent creation at $p"; exit 1; }
+            tmp=
+            written[i]=$(identity "$p")
+            [[ ${written[i]%:*:*:*} = "$staged" ]] || { fail "Concurrent change at $p. Check $backup"; exit 1; }
+        fi
+        done_count=$((i+1))
+        load "$p" && [[ $value = "${new[i]}" ]] || { fail "Check $p and $backup"; exit 1; }
+    done
+    done_count=0
+    pass "$op completed"
+}
+run() {
+    op=$1; shift
+    if [[ $# -gt 1 || ( $# = 1 && ( $1 != --dry-run || $op = doctor ) ) ]]; then exit 2; fi
+    dry=${1:-}; errors=0; warnings=0; passes=0
+    if [[ $op = doctor ]]; then
+        trap 'echo "Summary: $passes passed, $warnings warnings, $errors failures"' EXIT
+    fi
+    n=0; seen=0; source_ok=1
+    [[ ${HOME:-} = /* && $HOME != / && -d $HOME ]] || { fail "Use a non-root HOME directory"; exit 1; }
+    base=$HOME/.agentkit; meta=$base/manifest.tsv; lock=$base/.lock
+    codex_dir=${CODEX_HOME:-$HOME/.codex}
+    [[ $codex_dir != "$HOME/.gemini" && $codex_dir != "$base"* ]] || { fail "Use a separate CODEX_HOME"; exit 1; }
+    for tool in git awk shasum stat cat cp mv mkdir rm rmdir mktemp chmod date cut dirname uname ls; do
+        command -v "$tool" >/dev/null || fail "Install missing $tool"
+    done
+    [[ $(uname) = Darwin ]] || fail "Use macOS"
+    [[ $errors = 0 ]] || exit 1
+    pass "macOS $(uname -m), Bash $BASH_VERSION and required utilities"
+    safe "$base/backups/example" && safe "$lock" && [[ ! -e $lock ]] || { fail "Inspect runtime paths and lock"; exit 1; }
+    c=0; a=0
+    if command -v codex >/dev/null; then c=1; pass "Codex available"; else warn "Codex missing from PATH"; fi
+    if command -v agy >/dev/null; then a=1; pass "agy available"
+    elif [[ ${AGENTKIT_DISABLE_BUNDLED:-0} != 1 && -x /Applications/Gemini.app/Contents/Helpers/agy ]]; then a=1; warn "Bundled agy outside PATH"
+    else warn "agy unavailable"; fi
+    if [[ $op != uninstall ]]; then
+        if [[ -s $codex_dir/AGENTS.override.md && $c = 1 ]]; then fail "Review Codex global override"; fi
+        for f in "$HOME"/.gemini/{GEMINI.md,config/{AGENTS.md,GEMINI.md,rules.json,rules/*.md,plugins/*/rules/*.md}}; do
+            if [[ -f $f ]]; then warn "Review additional rules $f"; fi
+        done
+    fi
+    load "$meta" || { fail "Inspect $meta"; exit 1; }
+    raw_meta=$value; previous=$value; had=$present
+    if [[ $had = 1 ]]; then
+        checksum=${raw_meta%%$'\n'*}
+        previous=${raw_meta#*$'\n'}
+        if [[ $checksum != "$(hash "$previous")" || $previous != *$'\n' ]] ||
+            ! printf %s "$previous" | awk -F '\t' -v count="${#files[@]}" '
+                NR==1 {if ($1!="v2" || NF!=4) exit 1; next}
+                NF!=6 || seen[$1]++ || !$2 || !$3 || $4=="" || $5=="" {exit 1}
+                $1=="codex" || $1=="agy" {agents++; next}
+                {snapshots++}
+                END {if(!agents || snapshots!=count) exit 1}'; then
+            fail "Incomplete, legacy or corrupt manifest. Preserve files and recover matching manifest and originals from $base/backups"
+            exit 1
+        fi
+        pass "Installed ${previous%%$'\n'*}"
+    elif [[ $op = uninstall ]]; then
+        for f in "${files[@]}"; do
+            [[ ! -e $base/$f && ! -L $base/$f ]] || { fail "Missing manifest. Recover matching state from $base/backups"; exit 1; }
+        done
+        for f in "$codex_dir/AGENTS.md" "$HOME/.gemini/AGENTS.md"; do
+            load "$f" && [[ $value != *agentkit:* ]] || { fail "Check missing ownership manifest"; exit 1; }
+        done
+        echo "Nothing installed"; return
+    elif [[ $op = doctor ]]; then warn "No installation manifest"; fi
+    if [[ $op = install && $c$a = 00 && $had = 0 ]]; then warn "No CLI available, skipping installation"; return; fi
+    if [[ $op = uninstall || $root = "$base" ]]; then source_ok=0
+    else
+        [[ $(git -C "$root" rev-parse --show-toplevel 2>/dev/null || :) = "$root" ]] || { fail "Initialize Git in $root"; exit 1; }
+        branch=$(git -C "$root" symbolic-ref --short HEAD) || { fail "Check out a branch"; exit 1; }
+        rev=$(git -C "$root" rev-parse --verify HEAD 2>/dev/null || echo unborn)
+        pass "Source $branch $rev"
+        [[ -z $(git --no-optional-locks -C "$root" status --porcelain) ]] || warn "Using working tree changes"
+        for f in codex agy; do
+            load "$root/$f/AGENTS.md" && [[ -n $value && $value != *agentkit:* ]] ||
+                { fail "Check $f adapter. Use nonempty regular text without reserved markers"; exit 1; }
+            if [[ $f = codex ]]; then codex_part=$value; else agy_part=$value; fi
+        done
+        shared=; index=0
+        for f in "${files[@]}"; do
+            load "$root/$f" && [[ -n $value ]] || { fail "Check source $f"; exit 1; }
+            sources[index]=$value; index=$((index+1))
+            if [[ $f = shared/* && $value = *agentkit:* ]]; then fail "Remove reserved markers from $f"; exit 1; fi
+            if [[ $f = shared/* ]]; then shared+="$value"$'\n'; fi
+        done
+    fi
+    manifest=; index=0
+    for f in "${files[@]}"; do
+        plan_file "$f" "$base/$f" 1
+        index=$((index+1))
+    done
+    plan_file codex "$codex_dir/AGENTS.md" "$c"
+    plan_file agy "$HOME/.gemini/AGENTS.md" "$a"
+    [[ $seen = $(printf %s "$previous" | awk 'END {print NR ? NR-1 : 0}') ]] || fail "Unknown manifest entries"
+    [[ $errors = 0 ]] || exit 1
+    if [[ $op = doctor ]]; then
+        if [[ $had = 1 ]]; then pass "Manifest and managed files checked"; fi
+        if ((n)); then warn "Run install --dry-run to review drift"; fi
+        echo "Verify instruction loading manually in new sessions"; return
+    fi
+    if [[ $op = install && $c$a = 00 ]]; then warn "No CLI available, skipping installation"; return; fi
+    value=$raw_meta; present=$had
+    if [[ $op = uninstall ]]; then queue "$meta" DELETE ""
+    else
+        prefix="v2"$'\t'"$branch"$'\t'"$rev"$'\t'
+        if [[ $had = 1 && $previous != "v2"$'\t'"$branch"$'\t'* ]]; then warn "Changing installed branch"; fi
+        if [[ $n != 0 || $previous != "$prefix"* || ${previous#*$'\n'} != "$manifest" ]]; then
+            payload="$prefix$(date -u +%FT%TZ)"$'\n'"$manifest"
+            queue "$meta" WRITE "$(hash "$payload")"$'\n'"$payload"
+        else
+            echo "UNCHANGED $meta"
+        fi
+    fi
+    [[ $errors = 0 ]] || exit 1
+    echo "$op changes: $n $dry"
+    if [[ -z $dry && $n != 0 ]]; then apply_changes; fi
+}
