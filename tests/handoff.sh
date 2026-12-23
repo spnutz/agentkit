@@ -19,7 +19,7 @@ git init -qb fixture
 ln -s /usr/bin/true "$fixture/bin/codex"
 ln -s /usr/bin/true "$fixture/bin/agy"
 printf '%s\n' agentkit-handoff agentkit-resume > config/skills.conf
-./install.sh > "$fixture/install-log"
+./install.sh --non-interactive > "$fixture/install-log"
 helper=$HOME/.agentkit/scripts/handoff.sh
 [[ -x $helper ]]
 for skill in agentkit-handoff agentkit-resume; do
@@ -218,7 +218,7 @@ cd "$fixture/installer"
 "$HOME/.agentkit/scripts/doctor.sh" > "$fixture/doctor-log"
 ./uninstall.sh > "$fixture/uninstall-log"
 [[ ! -e $helper && -f $note ]]
-./install.sh > "$fixture/install-log"
+./install.sh --non-interactive > "$fixture/install-log"
 (cd "$project"; status_is 0 "$helper" show)
 cmp "$fixture/output" "$fixture/replacement"
 echo "PASS installed skills, worktree and branch isolation, stale state, unsafe notes, rolling backups, explicit recovery, competing saves and uninstall retention"
