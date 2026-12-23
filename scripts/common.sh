@@ -6,10 +6,17 @@ umask 077
 start='<!-- agentkit:start -->'
 end='<!-- agentkit:end -->'
 files=(shared/AGENTS.md shared/rules/{general,coding,git,security}.md scripts/common.sh scripts/doctor.sh)
+skill_pattern='^[a-z0-9]+(-[a-z0-9]+)*$'
+skill_limit=64
 fail() { echo "[FAIL] $*"; errors=$((errors+1)); }
 warn() { warnings=$((warnings+1)); echo "[WARNING] $*"; }
 pass() { passes=$((passes+1)); echo "[PASS] $*"; }
-hash() { printf %s "$1" | shasum -a 256 | cut -d' ' -f1; }
+hash() {
+    local result
+    result=$(printf %s "$1" | shasum -a 256 | cut -d' ' -f1) || return 1
+    [[ $result =~ ^[a-f0-9]{64}$ ]] || return 1
+    printf %s "$result"
+}
 read_text() {
     local s
     s=$(cat "$1" && printf .) || return 1
@@ -74,7 +81,7 @@ record() {
     manifest+="$key"$'\t'"$path"$'\t'"$1"$'\t'"$created"$'\t'"$sep"$'\t'"$prefix_hash"$'\n'
 }
 plan_file() {
-    local key=$1 path=$2 enabled=$3 line stored digest created=0 sep=0 prefix_hash=- before after block data part
+    local key=$1 path=$2 enabled=$3 data=${4-} line stored digest created=0 sep=0 prefix_hash=- before= after= block part
     line=$(printf %s "$previous" | awk -F '\t' -v k="$key" '$1==k')
     if [[ -n $line ]]; then
         seen=$((seen+1))
@@ -89,22 +96,21 @@ plan_file() {
     fi
     if [[ $key = codex || $key = agy ]]; then
         [[ ( $created = 0 || $sep = 0 ) && ( -z $line || $prefix_hash =~ ^[a-f0-9]{64}$ ) ]] || { fail "Invalid ownership for $key"; return; }
-    elif [[ $had = 1 && ( $created != 1 || $sep != 0 || $prefix_hash != - ) ]]; then
+    elif [[ -n $line && ( $created != 1 || $sep != 0 || $prefix_hash != - ) ]]; then
         fail "Restore snapshot ownership for $key"; return
     fi
     load "$path" || { fail "Inspect unsafe or unreadable destination $path"; return; }
     if [[ -n $line && $present = 0 ]]; then fail "Restore missing managed file $path"; return; fi
-    if [[ $key = shared/* || $key = scripts/* ]]; then
+    if [[ $key = shared/* || $key = scripts/* || $key = skills/* ]]; then
         if [[ -n $line ]]; then
             [[ $(hash "$value") = "$digest" ]] || { fail "Review modified snapshot $path"; return; }
         elif [[ $present = 1 ]]; then fail "Unowned file $path"; return
         fi
-        if [[ $op = uninstall ]]; then queue "$path" DELETE ""; return; fi
+        if [[ $op = uninstall || $enabled = 0 ]]; then queue "$path" DELETE ""; return; fi
         if [[ $source_ok = 0 ]]; then return; fi
-        data=${sources[$index]}
         created=1
     else
-        before=$value; after=
+        before=$value
         if [[ -n $line ]]; then
             before=${value%%"$start"*}; after=${value#*"$end"}
             block=${value#*"$start"}; block="$start${block%%"$end"*}$end"
@@ -148,12 +154,10 @@ plan_file() {
         [[ $shared$part != *agentkit:* ]] || { fail "Remove reserved markers from source"; return; }
         if (( ${#data} > 4096 )); then warn "Long instructions for $key"; fi
         if (( ${#before}+${#data}+${#after} > 24000 )); then warn "Review instruction size for $key"; fi
-        record "$(hash "$data")"
-        queue "$path" WRITE "$before$data$after"
-        return
     fi
-    record "$(hash "$data")"
-    queue "$path" WRITE "$data"
+    digest=$(hash "$data") || { fail "Cannot hash $key"; return; }
+    record "$digest"
+    queue "$path" WRITE "$before$data$after"
 }
 unchanged() {
     load "$p" && [[ $present = "${existed[i]}" && $value = "${old[i]}" ]] &&
@@ -252,6 +256,101 @@ apply_changes() {
     done_count=0
     pass "$op completed"
 }
+# Empty directories may remain after rollback or uninstall.
+available_skill_dir() {
+    local dir=$1 item
+    safe "$dir/agents/openai.yaml" || return 1
+    for item in "$dir" "$dir/agents"; do
+        [[ ! -e $item || ( -r $item && -x $item ) ]] || return 1
+    done
+    for item in "$dir"/* "$dir"/.[!.]* "$dir"/..?* "$dir"/agents/* "$dir"/agents/.[!.]* "$dir"/agents/..?*; do
+        [[ $item = "$dir/agents" || ( ! -e $item && ! -L $item ) ]] || return 1
+    done
+}
+valid_skill_doc() {
+    # Check the minimal front matter, without interpreting YAML.
+    printf %s "$value" | awk -v name="$1" '
+        /\r/ {exit 1}
+        NR==1 {if ($0!="---") exit 1; next}
+        closed {if (/[^[:space:]]/) body=1; next}
+        /^---$/ {closed=1; next}
+        /^name[[:space:]]*:/ {if ($0!="name: " name || names++) exit 1}
+        /^description[[:space:]]*:/ {
+            if (descriptions++ || !/^description: +[^[:space:]#]/) exit 1
+            if (/^description: +("[[:space:]]*"|\047[[:space:]]*\047)[[:space:]]*(#.*)?$/) exit 1
+        }
+        END {if(!names || !descriptions || !body) exit 1}'
+}
+plan_skills() {
+    local name registry key path chosen= doc policy enabled
+    skill_count=0
+    if [[ $source_ok = 1 ]]; then
+        load "$root/config/skills.conf" && [[ $present = 1 ]] || { fail "Restore regular config/skills.conf"; return; }
+        registry=$value
+        while IFS= read -r name; do
+            name=${name%$'\r'}
+            [[ $name =~ ^[[:space:]]*(#.*)?$ ]] && continue
+            if [[ ! $name =~ $skill_pattern || ${#name} -gt $skill_limit || " $chosen " = *" $name "* ]]; then
+                fail "Invalid or duplicate skill in config/skills.conf"; return
+            fi
+            chosen="$chosen $name"
+            skill_count=$((skill_count+1))
+        done <<< "$registry"
+        pass "Registry validated ($skill_count skills)"
+    fi
+    # Both lists contain only validated lowercase slugs.
+    policy=$'policy:\n  allow_implicit_invocation: false\n'
+    for name in $chosen; do
+        key=skills/$name
+        path=$HOME/.agents/$key
+        if [[ " $installed_skills " != *" $name "* ]] && ! available_skill_dir "$path"; then
+            fail "Review existing skill directory $path before installing"; return
+        fi
+        load "$root/$key/SKILL.md" && [[ $present = 1 ]] && valid_skill_doc "$name" ||
+            { fail "Check $key/SKILL.md name, description and body"; return; }
+        doc=$value
+        # Publish the invocation policy first and remove it last.
+        plan_file "$key/agents/openai.yaml" "$path/agents/openai.yaml" 1 "$policy"
+        plan_file "$key/SKILL.md" "$path/SKILL.md" 1 "$doc"
+    done
+    enabled=0
+    if [[ $source_ok = 0 ]]; then enabled=1; fi
+    for name in $installed_skills; do
+        [[ " $chosen " = *" $name "* ]] && continue
+        key=skills/$name
+        path=$HOME/.agents/$key
+        plan_file "$key/SKILL.md" "$path/SKILL.md" "$enabled"
+        plan_file "$key/agents/openai.yaml" "$path/agents/openai.yaml" "$enabled"
+    done
+}
+manifest_skills() {
+    # Return only names with a complete document and policy pair.
+    printf %s "$previous" | awk -F '\t' -v count="${#files[@]}" -v slug="$skill_pattern" -v limit="$skill_limit" '
+        NR==1 {
+            if ($2=="" || $3=="" || $4=="") exit 1
+            if ($1=="v3" && NF==5 && $5 ~ /^(0|[1-9][0-9]*)$/) expected=$5
+            else if ($1!="v2" || NF!=4) exit 1
+            next
+        }
+        NF!=6 || seen[$1]++ || $2=="" || $3=="" || $4=="" || $5=="" {exit 1}
+        $1=="codex" || $1=="agy" {agents++; next}
+        /^skills\// {
+            split($1,p,"/")
+            name=p[2]
+            if (name !~ slug || length(name)>limit) exit 1
+            if ($1=="skills/" name "/SKILL.md") {
+                docs++
+                printf "%s ", name
+            } else if ($1!="skills/" name "/agents/openai.yaml") exit 1
+            pairs[name]++
+            next
+        }
+        {snapshots++}
+        END {
+            if (!agents || snapshots!=count || docs!=expected) exit 1
+            for (name in pairs) if (pairs[name]!=2) exit 1
+        }'
+}
 run() {
     op=$1; shift
     if [[ $# -gt 1 || ( $# = 1 && ( $1 != --dry-run || $op = doctor ) ) ]]; then exit 2; fi
@@ -283,17 +382,12 @@ run() {
         done
     fi
     load "$meta" || { fail "Inspect $meta"; exit 1; }
-    raw_meta=$value; previous=$value; had=$present
+    raw_meta=$value; previous=$value; had=$present; installed_skills=
     if [[ $had = 1 ]]; then
         checksum=${raw_meta%%$'\n'*}
         previous=${raw_meta#*$'\n'}
-        if [[ $checksum != "$(hash "$previous")" || $previous != *$'\n' ]] ||
-            ! printf %s "$previous" | awk -F '\t' -v count="${#files[@]}" '
-                NR==1 {if ($1!="v2" || NF!=4) exit 1; next}
-                NF!=6 || seen[$1]++ || !$2 || !$3 || $4=="" || $5=="" {exit 1}
-                $1=="codex" || $1=="agy" {agents++; next}
-                {snapshots++}
-                END {if(!agents || snapshots!=count) exit 1}'; then
+        if [[ ! $checksum =~ ^[a-f0-9]{64}$ || $checksum != "$(hash "$previous")" || $previous != *$'\n' ]] ||
+            ! installed_skills=$(manifest_skills); then
             fail "Incomplete, legacy or corrupt manifest. Preserve files and recover matching manifest and originals from $base/backups"
             exit 1
         fi
@@ -308,7 +402,7 @@ run() {
         echo "Nothing installed"; return
     elif [[ $op = doctor ]]; then warn "No installation manifest"; fi
     if [[ $op = install && $c$a = 00 && $had = 0 ]]; then warn "No CLI available, skipping installation"; return; fi
-    if [[ $op = uninstall || $root = "$base" ]]; then source_ok=0
+    if [[ $op = uninstall || $root = "$base" || ( $op = install && $c$a = 00 ) ]]; then source_ok=0
     else
         [[ $(git -C "$root" rev-parse --show-toplevel 2>/dev/null || :) = "$root" ]] || { fail "Initialize Git in $root"; exit 1; }
         branch=$(git -C "$root" symbolic-ref --short HEAD) || { fail "Check out a branch"; exit 1; }
@@ -330,11 +424,12 @@ run() {
     fi
     manifest=; index=0
     for f in "${files[@]}"; do
-        plan_file "$f" "$base/$f" 1
+        plan_file "$f" "$base/$f" 1 "${sources[index]-}"
         index=$((index+1))
     done
     plan_file codex "$codex_dir/AGENTS.md" "$c"
     plan_file agy "$HOME/.gemini/AGENTS.md" "$a"
+    plan_skills
     [[ $seen = $(printf %s "$previous" | awk 'END {print NR ? NR-1 : 0}') ]] || fail "Unknown manifest entries"
     [[ $errors = 0 ]] || exit 1
     if [[ $op = doctor ]]; then
@@ -346,11 +441,13 @@ run() {
     value=$raw_meta; present=$had
     if [[ $op = uninstall ]]; then queue "$meta" DELETE ""
     else
-        prefix="v2"$'\t'"$branch"$'\t'"$rev"$'\t'
-        if [[ $had = 1 && $previous != "v2"$'\t'"$branch"$'\t'* ]]; then warn "Changing installed branch"; fi
+        prefix="v3"$'\t'"$branch"$'\t'"$rev"$'\t'
+        if [[ $had = 1 && ${previous#*$'\t'} != "$branch"$'\t'* ]]; then warn "Changing installed branch"; fi
         if [[ $n != 0 || $previous != "$prefix"* || ${previous#*$'\n'} != "$manifest" ]]; then
-            payload="$prefix$(date -u +%FT%TZ)"$'\n'"$manifest"
-            queue "$meta" WRITE "$(hash "$payload")"$'\n'"$payload"
+            timestamp=$(date -u +%FT%TZ) && [[ -n $timestamp ]] || { fail "Cannot date manifest"; exit 1; }
+            payload="$prefix$timestamp"$'\t'"$skill_count"$'\n'"$manifest"
+            checksum=$(hash "$payload") || { fail "Cannot hash manifest"; exit 1; }
+            queue "$meta" WRITE "$checksum"$'\n'"$payload"
         else
             echo "UNCHANGED $meta"
         fi

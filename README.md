@@ -1,9 +1,11 @@
 # AgentKit
 
-AgentKit installs personal Markdown instructions for Codex and Antigravity on Apple Silicon macOS. Start either agent inside a different Git project and keep its local conventions. Installation needs Bash 3.2, Git and standard macOS utilities. There is no daemon, service account or network step.
+AgentKit installs personal Markdown instructions and optional shared skills for Codex and Antigravity on Apple Silicon macOS. Start either agent inside a different Git project and keep its local conventions. Installation needs Bash 3.2, Git and standard macOS utilities. There is no daemon, service account or network step.
 
 ```mermaid
 flowchart LR
+  Registry[Skill registry and Markdown] --> Installer
+  Installer --> Skills[Shared user skills]
   Rules[Shared Markdown] --> Installer
   Adapters[Agent instructions] --> Installer
   Installer --> Snapshot[Private snapshot and manifest]
@@ -19,6 +21,8 @@ flowchart LR
 
 | Source | Role |
 | --- | --- |
+| config/skills.conf | Enabled skill names for this checkout |
+| skills/README.md | Skill source layout |
 | README.md | Operation and recovery guide |
 | .gitignore | Local artifacts and common private files |
 | install.sh | Plan or apply the current checkout |
@@ -38,7 +42,7 @@ The installer concatenates the five shared files in table order and appends the 
 
 - Codex uses `$CODEX_HOME/AGENTS.md` (default `~/.codex/AGENTS.md`). Keep CODEX_HOME consistent for updates and removal. A nonempty global AGENTS.override.md takes priority. Codex checks override, normal and configured fallback names from the Git root down to the launch directory. More specific instructions take priority. The default project budget is 32 KiB. See [Codex discovery](https://developers.openai.com/codex/guides/agents-md/).
 - Antigravity uses `~/.gemini/AGENTS.md`. Review other GEMINI.md, config and plugin rules for conflicts. Project rules include AGENTS.md, GEMINI.md and .agents/rules along the path to the Git root. Launch in the relevant directory. Avoid relying on identical conflict resolution across tools. Keep each rule below 24,000 bytes. See [Google rules](https://antigravity.google/docs/rules/).
-- Shared files and the two scripts are copied under `~/.agentkit/` with relative paths preserved. The v2 manifest starts with a SHA-256 digest of the entire remaining TSV payload. The payload includes the branch, revision, UTC time, paths, snapshot and block hashes, original prefix hashes, creation flags and separator types. Validation requires every snapshot and at least one agent record. Hashes detect drift and do not authenticate a malicious local change.
+- Shared files and the two scripts are copied under `~/.agentkit/` with relative paths preserved. The v3 manifest starts with a SHA-256 digest of the entire remaining TSV payload. The payload includes the branch, revision, UTC time, paths, snapshot and block hashes, original prefix hashes, creation flags and separator types. Validation requires every snapshot and at least one agent record. Hashes detect drift and do not authenticate a malicious local change.
 
 ## Operate
 
@@ -71,12 +75,12 @@ Keep the checkout for removal. Uninstall preserves additions outside the managed
 - If interrupted, check for a running installer before clearing an empty stale .lock directory inside the runtime directory. Compare the backup index and current destinations. Each write uses a sibling temporary file and rename. Rollback is best effort across files. Avoid concurrent edits. Empty directories can remain.
 - Use UTF-8 text and keep each marker on a separate line. Original LF, CRLF, empty files and missing final newlines round-trip without edits. If you add text after the block or modify the preceding text, removal keeps the separating line break to avoid joining user lines.
 - Installation refuses changed destinations with unexpected ownership, special permissions, flags, ACLs or extended attributes other than system-managed com.apple.provenance. Review attributes with `ls -ldeO@ PATH`. Preserve the original separately and investigate the constraint before retrying. Do not strip metadata blindly.
-- A legacy v1 manifest has no whole-file integrity check. Stop and review it against a known-good backup with the matching older checkout before switching to v2. There is no automatic migration. Never delete the manifest just to bypass validation.
+- A legacy v1 manifest has no whole-file integrity check. Stop and review it against a known-good backup with the matching older checkout before upgrading. There is no automatic v1 migration. Never delete the manifest just to bypass validation.
 - Rollback checks content and file identity, stages originals beside their destinations and leaves conflicting files for manual review. If interrupted, compare any sibling .rollback directories with the indexed backups. Do not edit destinations during installation. Shell checks and filesystem operations are separate and cannot exclude every concurrent change. Use a trusted checkout and private directories.
 
 ## Verification and roadmap
 
-The smoke suite uses an isolated environment, mock binaries and temporary Git worktrees under /private/tmp. It checks updates, user edits, conflicts, backup, removal, branch isolation and injected failures. The linked worktree fixture uses a separate symbolic HEAD without creating branch refs or commits. The metadata regression also uses the standard macOS xattr utility.
+The smoke suite uses an isolated environment, mock binaries and temporary Git worktrees under /private/tmp. It builds a synthetic registry and skills so it can run on branches with personal skills enabled. It checks v2 upgrades, policy and document ownership, updates, user edits, conflicts, backup, removal, branch isolation and injected failures. The linked worktree fixture uses a separate symbolic HEAD without creating branch refs or commits. The metadata regression also uses the standard macOS xattr utility.
 
 On 2026-12-22 local inspection identified Codex 0.179.0, standalone Homebrew agy 1.6.2 and the older bundled Gemini.app helper 1.5.5. PATH takes precedence over the bundled helper. Actual model behavior remains unverified. With explicit permission for authenticated model sessions, use a disposable user profile and synthetic Git project outside AgentKit. Never copy credentials into fixtures.
 
@@ -85,4 +89,55 @@ On 2026-12-22 local inspection identified Codex 0.179.0, standalone Homebrew agy
 3. Add a different phrase and a conflicting harmless naming convention to project AGENTS.md. Restart both agents. Check both phrases and project naming in a sample answer.
 4. Change the shared phrase, reinstall and repeat in fresh sessions. Uninstall and verify only the project phrase remains. Record CLI versions and differences.
 
-Future work includes shared skills, project-isolated handoffs and Git verification. Memory, hooks, synchronization and Windows installation remain outside this milestone.
+Future work includes project-isolated handoffs and Git verification. Memory, hooks, synchronization and Windows installation remain outside this milestone.
+
+## Shared skills
+
+The registry starts empty. Create a self-contained file such as
+`skills/example-review/SKILL.md` with this minimal format (LF line endings):
+
+```markdown
+---
+name: example-review
+description: Review a synthetic example on explicit request.
+---
+Only proceed when directly invoked in this turn. If uncertain, stop.
+Ask for a synthetic example and describe one improvement.
+```
+
+Add `example-review` on its own line in `config/skills.conf`. Names use 1–64
+lowercase ASCII letters and digits with single internal hyphens. Blank lines
+and full-line comments starting with # are ignored. Duplicate names fail.
+Use one matching `name` and one nonempty single-line `description` in the
+header, followed by a nonempty body. The installer checks this shape without
+parsing full YAML.
+Only SKILL.md is copied. Additional source files are ignored.
+
+Run `./install.sh --dry-run`, review every change, then run `./install.sh`.
+Each selected skill gets two managed files under `~/.agents/skills/<name>/`:
+
+- `SKILL.md` is a snapshot of the selected source.
+- `agents/openai.yaml` is generated with `policy.allow_implicit_invocation: false`.
+
+AgentKit writes the policy before publishing the skill and removes it last.
+If neither CLI is available, install checks any existing managed files and
+skips changes. Run install again with a CLI available to apply registry changes.
+
+A validated v2 installation upgrades on install. The v3 header adds the
+skill count and requires both records for each skill. Older installers cannot
+read v3. Use the updated scripts on each machine branch. Source doctor checks
+registry drift. Installed doctor checks recorded files without a checkout.
+Neither proves CLI loading.
+
+Remove a registry line and reinstall to back up and delete its verified files.
+Uninstall uses the manifest independently of the registry or CLI availability.
+Empty directories remain. Before adding a new skill, AgentKit accepts only an
+absent or readable, empty destination, optionally with an empty `agents/`
+directory. A conflicting directory, modified file or unsafe link stops installation.
+Review the conflict and preserve local edits before retrying.
+
+Test in a disposable profile with new sessions. Invoke `$example-review` in
+Codex and `/example-review` in agy. Check that quoting the command or mentioning
+the topic alone does not start the review. Explicit invocation depends on agent
+behavior, especially in agy. Bash cannot authenticate user intent. Do not put
+sensitive content in skills. Handoff and resume are planned separately.

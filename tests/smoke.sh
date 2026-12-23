@@ -1,5 +1,6 @@
 #!/bin/bash
 set -eu
+set -o pipefail
 if [[ ${1:-} != isolated ]]; then
     t=$(mktemp -d /private/tmp/agentkit.XXXXXX)
     trap 'rm -rf "$t"' EXIT
@@ -15,12 +16,29 @@ r="$t/source repo"
 mkdir "$r"
 cp -R shared scripts codex agy *.sh "$r/"
 cd "$r"
+# A machine branch can have real skills enabled, including the fixture names.
+reg=config/skills.conf
+mkdir config skills
+: > "$reg"
 git init -qb main
 for cli in codex agy; do ln -s /usr/bin/true "$t/bin/$cli"; done
 i() { ./install.sh "$@" > "$t/log"; }
 u() { ./uninstall.sh "$@" > "$t/log"; }
 bad() { if "$@" > "$t/log" 2>&1; then echo "Expected failure"; exit 1; fi; }
 snapshot() { (cd "$HOME"; find . -print; find . -type f -exec shasum {} +); }
+write_manifest() {
+    { shasum -a 256 < "$t/payload" | cut -d' ' -f1; cat "$t/payload"; } > "$m"
+}
+fail_manifest_write() {
+    cat > "$t/bin/mv" <<'MOCK'
+#!/bin/bash
+case "$*" in */manifest.tsv) exit 1;; esac
+exec /bin/mv "$@"
+MOCK
+    chmod +x "$t/bin/mv"
+    bad ./install.sh
+    rm "$t/bin/mv"
+}
 c=$HOME/.codex/AGENTS.md
 a=$HOME/.gemini/AGENTS.md
 b=$HOME/.agentkit
@@ -43,6 +61,158 @@ grep -q '^Summary: .*0 failures' "$t/log"
 if grep -Eq '^(WRITE|CREATE|UPDATE|DELETE) ' "$t/log"; then exit 1; fi
 [[ $s = "$(snapshot)" ]]
 echo "PASS fresh, spaces, repeat, dry runs, doctor"
+# Build a valid v2 fixture with the original four-field header.
+tail -n +2 "$m" | awk 'BEGIN {FS=OFS="\t"} NR==1 {$1="v2"; NF=4} {print}' > "$t/payload"
+write_manifest
+cp "$m" "$t/v2"
+dest=$HOME/.agents/skills
+mkdir -p "$dest/personal" "$b/handoffs"
+echo personal > "$dest/personal/SKILL.md"
+echo task > "$b/handoffs/keep"
+for name in alpha beta; do
+    mkdir "skills/$name"
+    printf '%s\n' --- "name: $name" 'description: Synthetic test' --- 'Test only.' > "skills/$name/SKILL.md"
+done
+printf ' # test\r\n\nalpha\r\nbeta' > "$reg"
+s=$(snapshot)
+i --dry-run
+if grep -q 'Changing installed branch' "$t/log"; then exit 1; fi
+awk '/^CREATE .*\/alpha\/agents\/openai.yaml$/ {policy=NR}
+     /^CREATE .*\/alpha\/SKILL.md$/ {doc=NR}
+     END {exit !(policy && doc>policy)}' "$t/log"
+[[ $s = "$(snapshot)" ]]
+cat > "$t/bin/shasum" <<'MOCK'
+#!/bin/bash
+cat > "$TMPDIR/hash-input"
+if grep -q "^$FAIL_HASH" "$TMPDIR/hash-input"; then exit 1; fi
+exec /usr/bin/shasum "$@" < "$TMPDIR/hash-input"
+MOCK
+chmod +x "$t/bin/shasum"
+for stage in policy: v3; do
+    bad env FAIL_HASH="$stage" ./install.sh
+    grep -q 'Cannot hash' "$t/log"
+done
+rm "$t/bin/shasum"
+ln -s /usr/bin/false "$t/bin/date"
+bad ./install.sh
+grep -q 'Cannot date manifest' "$t/log"
+rm "$t/bin/date"
+[[ $s = "$(snapshot)" ]]
+fail_manifest_write
+cmp "$m" "$t/v2"
+[[ ! -e $dest/alpha/SKILL.md && ! -e $dest/beta/agents/openai.yaml ]]
+i
+grep -q '^v3' "$m"
+printf 'policy:\n  allow_implicit_invocation: false\n' > "$t/expected-policy"
+cmp "$t/expected-policy" "$dest/alpha/agents/openai.yaml"
+cmp skills/alpha/SKILL.md "$dest/alpha/SKILL.md"
+i
+grep -q 'install changes: 0' "$t/log"
+"$b/scripts/doctor.sh" > "$t/log"
+cp "$m" "$t/v3"
+for mutation in '$d' 's|^skills/beta/agents/|skills/gamma/agents/|' '2s/2$/1/'; do
+    sed "1d;$mutation" "$t/v3" > "$t/payload"
+    write_manifest
+    bad ./uninstall.sh
+    grep -q 'corrupt manifest' "$t/log"
+    [[ -f $dest/beta/SKILL.md ]]
+done
+cp "$t/v3" "$m"
+echo "PASS skill upgrade, rollback, repeat and installed doctor"
+s=$(snapshot)
+for invalid in '../escape' '$(touch BAD)' 'alpha alpha' $'alpha\nalpha' 'a--b' 'Alpha' missing; do
+    echo "$invalid" > "$reg"
+    bad ./install.sh
+    [[ ! -e BAD && $s = "$(snapshot)" ]]
+done
+echo alpha > "$reg"
+mv skills/alpha/SKILL.md "$t/doc"
+ln -s "$t/doc" skills/alpha/SKILL.md
+bad ./install.sh
+rm skills/alpha/SKILL.md
+mv "$t/doc" skills/alpha/SKILL.md
+cp skills/alpha/SKILL.md "$t/doc"
+for header in $'description: \t' 'description: # empty' 'description: ""' "description: '  '" \
+    $'description: Test\ndescription:' $'description: Test\nname: alpha'; do
+    printf '%s\n' --- 'name: alpha' "$header" --- body > skills/alpha/SKILL.md
+    bad ./install.sh
+    grep -q 'Check skills/alpha/SKILL.md' "$t/log"
+done
+sed 's/name: alpha/name: beta/' "$t/doc" > skills/alpha/SKILL.md
+bad ./install.sh
+sed '$d' "$t/doc" > skills/alpha/SKILL.md
+bad ./install.sh
+mv "$t/doc" skills/alpha/SKILL.md
+./scripts/doctor.sh > "$t/log"
+grep -q 'review drift' "$t/log"
+rm "$t/bin/codex" "$t/bin/agy"
+i
+grep -q 'skipping installation' "$t/log"
+if grep -Eq '^(CREATE|UPDATE|DELETE) ' "$t/log"; then exit 1; fi
+[[ $s = "$(snapshot)" ]]
+for cli in codex agy; do ln -s /usr/bin/true "$t/bin/$cli"; done
+policy=$dest/beta/agents/openai.yaml
+mv "$policy" "$t/policy"
+ln -s "$t/policy" "$policy"
+bad ./install.sh
+bad "$b/scripts/doctor.sh"
+bad ./uninstall.sh
+rm "$policy"
+cp "$t/policy" "$policy"
+echo edited >> "$policy"
+bad ./install.sh
+bad "$b/scripts/doctor.sh"
+bad ./uninstall.sh
+mv "$t/policy" "$policy"
+echo "PASS skill metadata, source drift, missing CLIs and policy conflicts"
+echo edited >> "$dest/beta/SKILL.md"
+bad ./install.sh
+bad ./uninstall.sh
+bad ./scripts/doctor.sh
+cp skills/beta/SKILL.md "$dest/beta/SKILL.md"
+echo changed >> skills/alpha/SKILL.md
+i --dry-run
+awk '/^DELETE .*\/beta\/agents\/openai.yaml$/ {policy=NR}
+     /^DELETE .*\/beta\/SKILL.md$/ {doc=NR}
+     END {exit !(doc && policy>doc)}' "$t/log"
+grep -q "^UPDATE $dest/alpha/SKILL.md" "$t/log"
+fail_manifest_write
+cmp "$m" "$t/v3"
+cmp "$dest/beta/SKILL.md" skills/beta/SKILL.md
+cmp "$dest/beta/agents/openai.yaml" "$t/expected-policy"
+"$b/scripts/doctor.sh" > "$t/log"
+i
+[[ ! -e $dest/beta/SKILL.md && ! -e $dest/beta/agents/openai.yaml ]]
+grep -q "$dest/beta/SKILL.md" "$b"/backups/*/index.tsv
+echo user > "$dest/beta/SKILL.md"
+echo beta >> "$reg"
+bad ./install.sh
+grep -q user "$dest/beta/SKILL.md"
+rm "$dest/beta/SKILL.md"
+touch "$dest/beta/.personal"
+bad ./install.sh
+chmod 300 "$dest/beta"
+bad ./install.sh
+chmod 700 "$dest/beta"
+rm "$dest/beta/.personal"
+ln -s "$t/missing" "$dest/beta/agents/.personal"
+bad ./install.sh
+rm "$dest/beta/agents/.personal"
+i
+cmp skills/beta/SKILL.md "$dest/beta/SKILL.md"
+rm "$reg"
+"$b/scripts/doctor.sh" > "$t/log"
+bad ./scripts/doctor.sh
+u --dry-run
+[[ -f $dest/alpha/SKILL.md ]]
+u
+u
+[[ ! -e $dest/alpha/SKILL.md && ! -e $dest/beta/agents/openai.yaml ]]
+grep -q personal "$dest/personal/SKILL.md"
+grep -q task "$b/handoffs/keep"
+: > "$reg"
+i
+echo "PASS skill registry validation, conflicts, backup, sync and uninstall"
 mkdir "$b/.lock"
 bad ./install.sh
 rmdir "$b/.lock"
@@ -96,7 +266,7 @@ printf '%s\n' "$t/other/.git" > "$wt/gitdir"
 echo ../.. > "$wt/commondir"
 echo 'ref: refs/heads/machine/test' > "$wt/HEAD"
 git -C "$t/other" worktree list --porcelain | grep -F "$t/other"
-cp -R shared scripts codex agy *.sh "$t/other/"
+cp -R config skills shared scripts codex agy *.sh "$t/other/"
 (cd "$t/other"; ./install.sh --dry-run > "$t/log")
 grep -q updated "$c"
 grep -q 'Changing installed branch' "$t/log"
@@ -184,16 +354,9 @@ touch "$CODEX_HOME/AGENTS.md"
 chmod 400 "$CODEX_HOME/AGENTS.md"
 bad ./install.sh
 chmod 600 "$CODEX_HOME/AGENTS.md"
-cat > "$t/bin/mv" <<'MOCK'
-#!/bin/bash
-case "$*" in */manifest.tsv) exit 1;; esac
-exec /bin/mv "$@"
-MOCK
-chmod +x "$t/bin/mv"
-bad ./install.sh
+fail_manifest_write
 [[ ! -s $CODEX_HOME/AGENTS.md && ! -e $m && ! -e $b/shared/AGENTS.md ]]
 echo "PASS permissions and rollback"
-rm "$t/bin/mv"
 printf 'personal' > "$CODEX_HOME/AGENTS.md"
 i
 cat > "$t/bin/rm" <<'MOCK'
