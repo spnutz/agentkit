@@ -61,8 +61,9 @@ grep -q '^Summary: .*0 failures' "$t/log"
 if grep -Eq '^(WRITE|CREATE|UPDATE|DELETE) ' "$t/log"; then exit 1; fi
 [[ $s = "$(snapshot)" ]]
 echo "PASS fresh, spaces, repeat, dry runs, doctor"
-# Build a valid v2 fixture with the original four-field header.
-tail -n +2 "$m" | awk 'BEGIN {FS=OFS="\t"} NR==1 {$1="v2"; NF=4} {print}' > "$t/payload"
+# Build a v2 fixture from before the handoff helper was managed.
+rm "$b/scripts/handoff.sh"
+tail -n +2 "$m" | awk 'BEGIN {FS=OFS="\t"} NR==1 {$1="v2"; NF=4} $1!="scripts/handoff.sh" {print}' > "$t/payload"
 write_manifest
 cp "$m" "$t/v2"
 dest=$HOME/.agents/skills

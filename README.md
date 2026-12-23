@@ -36,7 +36,9 @@ flowchart LR
 | agy/AGENTS.md | Reserved Antigravity guidance |
 | scripts/common.sh | Planning, rendering, integrity checks, backup and writes |
 | scripts/doctor.sh | Read-only diagnostics |
+| scripts/handoff.sh | Save and read a local worktree handoff |
 | tests/smoke.sh | Disposable HOME, Git worktrees and mock tools |
+| tests/handoff.sh | Handoff storage and installer regression tests |
 
 The installer concatenates the five shared files in table order and appends the relevant agent file. It inserts the text between `<!-- agentkit:start -->` and `<!-- agentkit:end -->` in each target. Keep these markers reserved. Edit rules in source and personal text outside the markers. A Markdown link alone cannot guarantee inclusion.
 
@@ -50,6 +52,7 @@ Use a named Git branch at the checkout root. An unborn branch works. Review unco
 
 ```bash
 ./tests/smoke.sh
+./tests/handoff.sh
 ./install.sh --dry-run
 ./install.sh
 ./scripts/doctor.sh
@@ -89,7 +92,7 @@ On 2026-12-22 local inspection identified Codex 0.179.0, standalone Homebrew agy
 3. Add a different phrase and a conflicting harmless naming convention to project AGENTS.md. Restart both agents. Check both phrases and project naming in a sample answer.
 4. Change the shared phrase, reinstall and repeat in fresh sessions. Uninstall and verify only the project phrase remains. Record CLI versions and differences.
 
-Future work includes project-isolated handoffs and Git verification. Memory, hooks, synchronization and Windows installation remain outside this milestone.
+Future work includes Git verification. Automatic memory, hooks, synchronization and Windows installation remain outside this milestone.
 
 ## Shared skills
 
@@ -140,4 +143,33 @@ Test in a disposable profile with new sessions. Invoke `$example-review` in
 Codex and `/example-review` in agy. Check that quoting the command or mentioning
 the topic alone does not start the review. Explicit invocation depends on agent
 behavior, especially in agy. Bash cannot authenticate user intent. Do not put
-sensitive content in skills. Handoff and resume are planned separately.
+sensitive content in skills.
+
+## Project handoffs
+
+Add `agentkit-handoff` and `agentkit-resume` to `config/skills.conf` to opt in,
+then preview and apply the installation. From a named Git branch, invoke
+`$agentkit-handoff` in Codex or `/agentkit-handoff` in Antigravity to save a
+summary. Invoke `$agentkit-resume` or `/agentkit-resume` to read that summary
+in another session.
+
+The helper stores one note of up to 64 KiB per physical Git worktree and
+branch under `~/.agentkit/handoffs/<worktree-id>/<branch-id>/latest.md`.
+Linked worktrees, separate clones, and different branches each have their
+own note. Moving the worktree or renaming the branch changes where the helper
+looks for its note. Use personal projects or sanitized summaries. Never put
+credentials, secrets, or company data in personal handoff storage.
+
+To use the installed helper directly from the project, pass a Markdown
+draft to `"$HOME/.agentkit/scripts/handoff.sh" save < draft.md` or read the
+current note with `"$HOME/.agentkit/scripts/handoff.sh" show`. A missing note
+returns exit 3. A stale note is printed with a warning and exit 4. The stale
+check covers the current commit, Git status, and staged and unstaged tracked
+changes. It does not track edits to an untracked file that stays at the same
+path. Verify the live worktree before resuming.
+
+The helper refuses damaged notes and serializes saves with a lock beside the
+note. If interrupted, check for a running writer before removing an empty
+stale `.write-lock` directory. Uninstall removes the helper and installed
+skills and preserves saved notes. Upgrade from PR 1 with the updated installer.
+Earlier installers cannot read a manifest that tracks the helper.
