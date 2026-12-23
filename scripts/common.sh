@@ -282,30 +282,55 @@ valid_skill_doc() {
         }
         END {if(!names || !descriptions || !body) exit 1}'
 }
+load_registry() {
+    local name registry
+    registry_skills=
+    registry_count=0
+    load "$root/config/skills.conf" && [[ $present = 1 ]] || { fail "Restore regular config/skills.conf"; return 1; }
+    registry=$value
+    while IFS= read -r name; do
+        name=${name%$'\r'}
+        [[ $name =~ ^[[:space:]]*(#.*)?$ ]] && continue
+        if [[ ! $name =~ $skill_pattern || ${#name} -gt $skill_limit || " $registry_skills " = *" $name "* ]]; then
+            fail "Invalid or duplicate skill in config/skills.conf"; return 1
+        fi
+        registry_skills="${registry_skills:+$registry_skills }$name"
+        registry_count=$((registry_count+1))
+    done <<< "$registry"
+    return 0
+}
 plan_skills() {
-    local name registry key path chosen= doc policy enabled
+    local name key path chosen= doc policy enabled
     skill_count=0
+    skills_to_install=
+    skills_to_remove=
     if [[ $source_ok = 1 ]]; then
-        load "$root/config/skills.conf" && [[ $present = 1 ]] || { fail "Restore regular config/skills.conf"; return; }
-        registry=$value
-        while IFS= read -r name; do
-            name=${name%$'\r'}
-            [[ $name =~ ^[[:space:]]*(#.*)?$ ]] && continue
-            if [[ ! $name =~ $skill_pattern || ${#name} -gt $skill_limit || " $chosen " = *" $name "* ]]; then
-                fail "Invalid or duplicate skill in config/skills.conf"; return
-            fi
-            chosen="$chosen $name"
-            skill_count=$((skill_count+1))
-        done <<< "$registry"
-        pass "Registry validated ($skill_count skills)"
+        if [[ ${selection_override:-0} = 1 ]]; then
+            for name in ${selected_skills:-}; do
+                if [[ ! $name =~ $skill_pattern || ${#name} -gt $skill_limit || " $chosen " = *" $name "* ]]; then
+                    fail "Invalid or duplicate selected skill"; return
+                fi
+                chosen="${chosen:+$chosen }$name"
+                skill_count=$((skill_count+1))
+            done
+            pass "Selection validated ($skill_count skills)"
+        else
+            load_registry || return
+            chosen=$registry_skills
+            skill_count=$registry_count
+            pass "Registry validated ($skill_count skills)"
+        fi
     fi
     # Both lists contain only validated lowercase slugs.
     policy=$'policy:\n  allow_implicit_invocation: false\n'
     for name in $chosen; do
         key=skills/$name
         path=$HOME/.agents/$key
-        if [[ " $installed_skills " != *" $name "* ]] && ! available_skill_dir "$path"; then
-            fail "Review existing skill directory $path before installing"; return
+        if [[ " $installed_skills " != *" $name "* ]]; then
+            skills_to_install="${skills_to_install:+$skills_to_install }$name"
+            if ! available_skill_dir "$path"; then
+                fail "Review existing skill directory $path before installing"; return
+            fi
         fi
         load "$root/$key/SKILL.md" && [[ $present = 1 ]] && valid_skill_doc "$name" ||
             { fail "Check $key/SKILL.md name, description and body"; return; }
@@ -318,6 +343,9 @@ plan_skills() {
     if [[ $source_ok = 0 ]]; then enabled=1; fi
     for name in $installed_skills; do
         [[ " $chosen " = *" $name "* ]] && continue
+        if [[ $enabled = 0 ]]; then
+            skills_to_remove="${skills_to_remove:+$skills_to_remove }$name"
+        fi
         key=skills/$name
         path=$HOME/.agents/$key
         plan_file "$key/SKILL.md" "$path/SKILL.md" "$enabled"
@@ -353,10 +381,56 @@ manifest_skills() {
             for (name in pairs) if (pairs[name]!=2) exit 1
         }'
 }
+load_interactive_helper() {
+    if [[ -L $root/scripts || -L $root/scripts/interactive.sh || ! -f $root/scripts/interactive.sh ]]; then
+        fail "Restore scripts/interactive.sh as a regular file in a physical scripts directory"
+        exit 1
+    fi
+    source "$root/scripts/interactive.sh"
+}
 run() {
     op=$1; shift
-    if [[ $# -gt 1 || ( $# = 1 && ( $1 != --dry-run || $op = doctor ) ) ]]; then exit 2; fi
-    dry=${1:-}; errors=0; warnings=0; passes=0
+    dry=; non_interactive=0; interactive=0; show_help=0
+    selection_override=0; selected_skills=; registry_changed=0; selection_cancelled=0
+    if [[ $op = install ]]; then
+        while [[ $# -gt 0 ]]; do
+            case $1 in
+                --dry-run)
+                    [[ -z $dry ]] || exit 2
+                    dry=--dry-run ;;
+                --non-interactive)
+                    [[ $non_interactive = 0 ]] || exit 2
+                    non_interactive=1 ;;
+                --help|-h)
+                    [[ $show_help = 0 ]] || exit 2
+                    show_help=1 ;;
+                *)
+                    exit 2 ;;
+            esac
+            shift
+        done
+        if [[ $show_help = 1 ]]; then
+            if [[ -n $dry || $non_interactive = 1 ]]; then exit 2; fi
+            errors=0
+            load_interactive_helper
+            install_usage
+            return 0
+        fi
+    elif [[ $# -gt 1 || ( $# = 1 && ( $1 != --dry-run || $op = doctor ) ) ]]; then
+        exit 2
+    else
+        dry=${1:-}
+    fi
+    errors=0; warnings=0; passes=0
+    if [[ $op = install && -z $dry && $non_interactive = 0 ]]; then
+        if [[ ${AGENTKIT_FORCE_INTERACTIVE:-0} = 1 || ( -t 0 && -t 1 ) ]]; then
+            interactive=1
+            load_interactive_helper
+        else
+            fail "Interactive terminal required. Run with --non-interactive to apply config/skills.conf or --dry-run to preview"
+            exit 1
+        fi
+    fi
     if [[ $op = doctor ]]; then
         trap 'echo "Summary: $passes passed, $warnings warnings, $errors failures"' EXIT
     fi
@@ -424,6 +498,14 @@ run() {
             if [[ $f = shared/* ]]; then shared+="$value"$'\n'; fi
         done
     fi
+    if [[ $interactive = 1 && $source_ok = 1 ]]; then
+        load_registry || exit 1
+        prompt_skill_selection || exit 1
+        if [[ $selection_cancelled = 1 ]]; then
+            echo "Installation cancelled. No changes were made."
+            return 0
+        fi
+    fi
     manifest=; index=0
     for f in "${files[@]}"; do
         plan_file "$f" "$base/$f" 1 "${sources[index]-}"
@@ -460,8 +542,29 @@ run() {
         else
             echo "UNCHANGED $meta"
         fi
+        if [[ $interactive = 1 && $registry_changed = 1 ]]; then
+            new_registry=$(render_registry "$selected_skills")
+            new_registry=${new_registry%.}
+            load "$root/config/skills.conf" && [[ $present = 1 ]] || { fail "Restore regular config/skills.conf"; exit 1; }
+            queue "$root/config/skills.conf" WRITE "$new_registry"
+        fi
     fi
     [[ $errors = 0 ]] || exit 1
     echo "$op changes: $n $dry"
+    if [[ $interactive = 1 ]]; then
+        if [[ $n = 0 ]]; then
+            echo "No changes to apply."
+            return 0
+        fi
+        if ! confirm_install_plan; then
+            echo "Installation cancelled. No changes were made."
+            return 0
+        fi
+        apply_changes
+        if [[ $registry_changed = 1 ]]; then
+            echo "Updated config/skills.conf (not committed). Review with git diff."
+        fi
+        return 0
+    fi
     if [[ -z $dry && $n != 0 ]]; then apply_changes; fi
 }

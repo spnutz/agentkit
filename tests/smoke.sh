@@ -22,7 +22,7 @@ mkdir config skills
 : > "$reg"
 git init -qb main
 for cli in codex agy; do ln -s /usr/bin/true "$t/bin/$cli"; done
-i() { ./install.sh "$@" > "$t/log"; }
+i() { if [[ $# = 0 ]]; then ./install.sh --non-interactive > "$t/log"; else ./install.sh "$@" > "$t/log"; fi; }
 u() { ./uninstall.sh "$@" > "$t/log"; }
 bad() { if "$@" > "$t/log" 2>&1; then echo "Expected failure"; exit 1; fi; }
 snapshot() { (cd "$HOME"; find . -print; find . -type f -exec shasum {} +); }
@@ -36,7 +36,7 @@ case "$*" in */manifest.tsv) exit 1;; esac
 exec /bin/mv "$@"
 MOCK
     chmod +x "$t/bin/mv"
-    bad ./install.sh
+    bad ./install.sh --non-interactive
     rm "$t/bin/mv"
 }
 c=$HOME/.codex/AGENTS.md
@@ -90,12 +90,12 @@ exec /usr/bin/shasum "$@" < "$TMPDIR/hash-input"
 MOCK
 chmod +x "$t/bin/shasum"
 for stage in policy: v3; do
-    bad env FAIL_HASH="$stage" ./install.sh
+    bad env FAIL_HASH="$stage" ./install.sh --non-interactive
     grep -q 'Cannot hash' "$t/log"
 done
 rm "$t/bin/shasum"
 ln -s /usr/bin/false "$t/bin/date"
-bad ./install.sh
+bad ./install.sh --non-interactive
 grep -q 'Cannot date manifest' "$t/log"
 rm "$t/bin/date"
 [[ $s = "$(snapshot)" ]]
@@ -123,26 +123,26 @@ echo "PASS skill upgrade, rollback, repeat and installed doctor"
 s=$(snapshot)
 for invalid in '../escape' '$(touch BAD)' 'alpha alpha' $'alpha\nalpha' 'a--b' 'Alpha' missing; do
     echo "$invalid" > "$reg"
-    bad ./install.sh
+    bad ./install.sh --non-interactive
     [[ ! -e BAD && $s = "$(snapshot)" ]]
 done
 echo alpha > "$reg"
 mv skills/alpha/SKILL.md "$t/doc"
 ln -s "$t/doc" skills/alpha/SKILL.md
-bad ./install.sh
+bad ./install.sh --non-interactive
 rm skills/alpha/SKILL.md
 mv "$t/doc" skills/alpha/SKILL.md
 cp skills/alpha/SKILL.md "$t/doc"
 for header in $'description: \t' 'description: # empty' 'description: ""' "description: '  '" \
     $'description: Test\ndescription:' $'description: Test\nname: alpha'; do
     printf '%s\n' --- 'name: alpha' "$header" --- body > skills/alpha/SKILL.md
-    bad ./install.sh
+    bad ./install.sh --non-interactive
     grep -q 'Check skills/alpha/SKILL.md' "$t/log"
 done
 sed 's/name: alpha/name: beta/' "$t/doc" > skills/alpha/SKILL.md
-bad ./install.sh
+bad ./install.sh --non-interactive
 sed '$d' "$t/doc" > skills/alpha/SKILL.md
-bad ./install.sh
+bad ./install.sh --non-interactive
 mv "$t/doc" skills/alpha/SKILL.md
 ./scripts/doctor.sh > "$t/log"
 grep -q 'review drift' "$t/log"
@@ -155,19 +155,19 @@ for cli in codex agy; do ln -s /usr/bin/true "$t/bin/$cli"; done
 policy=$dest/beta/agents/openai.yaml
 mv "$policy" "$t/policy"
 ln -s "$t/policy" "$policy"
-bad ./install.sh
+bad ./install.sh --non-interactive
 bad "$b/scripts/doctor.sh"
 bad ./uninstall.sh
 rm "$policy"
 cp "$t/policy" "$policy"
 echo edited >> "$policy"
-bad ./install.sh
+bad ./install.sh --non-interactive
 bad "$b/scripts/doctor.sh"
 bad ./uninstall.sh
 mv "$t/policy" "$policy"
 echo "PASS skill metadata, source drift, missing CLIs and policy conflicts"
 echo edited >> "$dest/beta/SKILL.md"
-bad ./install.sh
+bad ./install.sh --non-interactive
 bad ./uninstall.sh
 bad ./scripts/doctor.sh
 cp skills/beta/SKILL.md "$dest/beta/SKILL.md"
@@ -187,17 +187,17 @@ i
 grep -q "$dest/beta/SKILL.md" "$b"/backups/*/index.tsv
 echo user > "$dest/beta/SKILL.md"
 echo beta >> "$reg"
-bad ./install.sh
+bad ./install.sh --non-interactive
 grep -q user "$dest/beta/SKILL.md"
 rm "$dest/beta/SKILL.md"
 touch "$dest/beta/.personal"
-bad ./install.sh
+bad ./install.sh --non-interactive
 chmod 300 "$dest/beta"
-bad ./install.sh
+bad ./install.sh --non-interactive
 chmod 700 "$dest/beta"
 rm "$dest/beta/.personal"
 ln -s "$t/missing" "$dest/beta/agents/.personal"
-bad ./install.sh
+bad ./install.sh --non-interactive
 rm "$dest/beta/agents/.personal"
 i
 cmp skills/beta/SKILL.md "$dest/beta/SKILL.md"
@@ -215,7 +215,7 @@ grep -q task "$b/handoffs/keep"
 i
 echo "PASS skill registry validation, conflicts, backup, sync and uninstall"
 mkdir "$b/.lock"
-bad ./install.sh
+bad ./install.sh --non-interactive
 rmdir "$b/.lock"
 cp "$m" "$t/meta"
 for mutation in '$d' '3d' '/^codex/s/	1	0	/	0	0	/' '/^agy/s/	1	0	/	1	2	/'; do
@@ -223,7 +223,7 @@ for mutation in '$d' '3d' '/^codex/s/	1	0	/	0	0	/' '/^agy/s/	1	0	/	1	2	/'; do
     if cmp -s "$m" "$t/meta"; then exit 1; fi
     bad ./uninstall.sh
     grep -q 'corrupt manifest' "$t/log"
-    bad ./install.sh
+    bad ./install.sh --non-interactive
     [[ -f $c && -f $a && -f $m ]]
 done
 bad ./scripts/doctor.sh
@@ -237,12 +237,12 @@ for f in "$c" "$b/shared/AGENTS.md"; do
     cp "$f" "$t/save"
     echo 'changed' > "$f"
     bad ./uninstall.sh
-    bad ./install.sh
+    bad ./install.sh --non-interactive
     cp "$t/save" "$f"
 done
 cp "$c" "$t/save"
 cat "$t/save" >> "$c"
-bad ./install.sh
+bad ./install.sh --non-interactive
 cp "$t/save" "$c"
 echo "PASS lock, ownership, corruption, drift, duplicate blocks"
 mkdir "$b/memory"
@@ -276,39 +276,39 @@ printf '\r\nafter\n' >> "$t/original"
 cmp "$c" "$t/original"
 echo "PASS backup, preservation, update, branch isolation, worktree, uninstall"
 echo override > "$HOME/.codex/AGENTS.override.md"
-bad ./install.sh
+bad ./install.sh --non-interactive
 rm "$HOME/.codex/AGENTS.override.md"
 echo '<!-- agentkit:start -->' > "$c"
-bad ./install.sh
+bad ./install.sh --non-interactive
 rm "$c"
 ln -s "$t/original" "$c"
-bad ./install.sh
+bad ./install.sh --non-interactive
 [[ -L $c ]]
 rm "$t/original"
-bad ./install.sh
+bad ./install.sh --non-interactive
 grep -q Broken "$t/log"
 rm "$c"
 touch "$b/shared/AGENTS.md"
-bad ./install.sh
+bad ./install.sh --non-interactive
 rm "$b/shared/AGENTS.md"
 for f in codex/AGENTS.md agy/AGENTS.md; do
     mv "$f" "$t/adapter"
     ln -s "$t/adapter" "$f"
-    bad ./install.sh
+    bad ./install.sh --non-interactive
     rm "$f"
     ln -s "$t/missing" "$f"
-    bad ./install.sh
+    bad ./install.sh --non-interactive
     rm "$f"
     mkfifo "$f"
-    bad ./install.sh
+    bad ./install.sh --non-interactive
     rm "$f"
     echo '<!-- agentkit:end -->' > "$f"
-    bad ./install.sh
+    bad ./install.sh --non-interactive
     mv "$t/adapter" "$f"
 done
 mv scripts/common.sh "$t/common"
 ln -s "$t/common" scripts/common.sh
-bad ./install.sh
+bad ./install.sh --non-interactive
 rm scripts/common.sh
 mv "$t/common" scripts/common.sh
 echo "PASS adapter links, special files, invalid markers"
@@ -334,7 +334,7 @@ printf 'edited\n' > "$t/expected"
 cmp "$c" "$t/expected"
 echo "PASS exact LF, CRLF, empty, Unicode, edits around block"
 xattr -w org.agentkit.test test "$c"
-bad ./install.sh
+bad ./install.sh --non-interactive
 grep -q 'extended attributes' "$t/log"
 [[ $(xattr -p org.agentkit.test "$c") = test ]]
 rm "$c"
@@ -353,7 +353,7 @@ echo "PASS conflicts, links, missing tools, custom HOME"
 ln -s /usr/bin/true "$t/bin/codex"
 touch "$CODEX_HOME/AGENTS.md"
 chmod 400 "$CODEX_HOME/AGENTS.md"
-bad ./install.sh
+bad ./install.sh --non-interactive
 chmod 600 "$CODEX_HOME/AGENTS.md"
 fail_manifest_write
 [[ ! -s $CODEX_HOME/AGENTS.md && ! -e $m && ! -e $b/shared/AGENTS.md ]]

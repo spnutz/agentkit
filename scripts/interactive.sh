@@ -1,0 +1,299 @@
+# Bash 3.2 interactive installer helpers. Used only from a source checkout.
+
+install_usage() {
+    cat <<'EOF'
+Usage: ./install.sh [OPTIONS]
+
+Install or update AgentKit instructions, helper scripts, and shared skills.
+
+Options:
+  --dry-run          Preview planned changes using current config/skills.conf without modifying files.
+  --non-interactive  Apply changes using current config/skills.conf without prompting.
+  --help, -h         Show this help message and exit.
+
+Default behavior:
+  When run in an interactive terminal without --dry-run or --non-interactive,
+  ./install.sh discovers skills in skills/, lets you select or deselect them,
+  shows the installation plan, asks for confirmation (default: No), applies
+  changes, and persists any selection updates back to config/skills.conf.
+
+  Without an interactive terminal, ./install.sh exits with status 1 unless
+  --non-interactive or --dry-run is provided.
+EOF
+}
+
+skill_description() {
+    printf %s "$1" | awk '
+        NR==1 {next}
+        /^---$/ {exit}
+        /^description: +/ {
+            sub(/^description: +/, "")
+            sub(/[[:space:]]+$/, "")
+            if ((substr($0, 1, 1)=="\"" && substr($0, length($0), 1)=="\"") ||
+                (substr($0, 1, 1)=="\047" && substr($0, length($0), 1)=="\047")) {
+                $0 = substr($0, 2, length($0)-2)
+            }
+            print
+            exit
+        }'
+}
+
+same_skill_set() {
+    local a=$1 b=$2 item
+    for item in $a; do
+        [[ " $b " = *" $item "* ]] || return 1
+    done
+    for item in $b; do
+        [[ " $a " = *" $item "* ]] || return 1
+    done
+    return 0
+}
+
+render_registry() {
+    local skills=$1 item out
+    if [[ -z $skills ]]; then
+        out='# One skill directory name per line. No skills enabled by default.'$'\n'
+    else
+        out='# One skill directory name per line.'$'\n'
+        for item in $skills; do
+            out+="$item"$'\n'
+        done
+    fi
+    printf '%s.' "$out"
+}
+
+discover_skills() {
+    local entry name desc
+    avail_names=()
+    avail_descs=()
+    avail_selected=()
+    avail_count=0
+    if [[ ! -e $root/skills ]]; then
+        return 0
+    fi
+    if ! safe "$root/skills/example" || [[ ! -d $root/skills ]]; then
+        fail "Inspect skills directory $root/skills"
+        return 1
+    fi
+    for entry in "$root"/skills/*; do
+        [[ -e $entry || -L $entry ]] || continue
+        if [[ -L $entry ]]; then
+            warn "Skipping symlinked skill entry $entry"
+            continue
+        fi
+        [[ -d $entry ]] || continue
+        name=${entry##*/}
+        if [[ ! $name =~ $skill_pattern || ${#name} -gt $skill_limit ]]; then
+            warn "Skipping invalid skill directory skills/$name"
+            continue
+        fi
+        if ! load "$entry/SKILL.md" || [[ $present != 1 ]] || ! valid_skill_doc "$name"; then
+            warn "Skipping invalid skill skills/$name"
+            continue
+        fi
+        desc=$(skill_description "$value")
+        avail_names[avail_count]=$name
+        avail_descs[avail_count]=$desc
+        if [[ " $registry_skills " = *" $name "* ]]; then
+            avail_selected[avail_count]=1
+        else
+            avail_selected[avail_count]=0
+        fi
+        avail_count=$((avail_count+1))
+    done
+    for name in $registry_skills; do
+        local found=0 idx
+        for ((idx=0; idx<avail_count; idx++)); do
+            if [[ ${avail_names[idx]} = "$name" ]]; then
+                found=1
+                break
+            fi
+        done
+        if [[ $found = 0 ]]; then
+            fail "Check skills/$name/SKILL.md name, description and body"
+            return 1
+        fi
+    done
+    return 0
+}
+
+print_skill_menu() {
+    local manifest_summary cli_summary orphaned= idx name mark tag
+    if [[ $had = 0 ]]; then
+        manifest_summary="none (fresh install)"
+    else
+        local header=${previous%%$'\n'*}
+        local ver=${header%%$'\t'*}
+        if [[ $ver = v2 ]]; then
+            manifest_summary="v2 (upgrade to v3)"
+        else
+            local count_installed=0
+            for name in $installed_skills; do count_installed=$((count_installed+1)); done
+            manifest_summary="$ver ($count_installed installed skills)"
+        fi
+    fi
+    cli_summary=
+    if [[ $c = 1 ]]; then cli_summary=codex; fi
+    if [[ $a = 1 ]]; then
+        if [[ -n $cli_summary ]]; then cli_summary+=", agy"; else cli_summary=agy; fi
+    fi
+
+    printf '\nAgentKit Installer\n'
+    printf -- '-----------------------------\n\n'
+    printf 'Branch: %s\n' "$branch"
+    printf 'Installed manifest: %s\n' "$manifest_summary"
+    printf 'Active CLIs: %s\n\n' "$cli_summary"
+
+    for name in $installed_skills; do
+        local in_avail=0
+        for ((idx=0; idx<avail_count; idx++)); do
+            if [[ ${avail_names[idx]} = "$name" ]]; then
+                in_avail=1
+                break
+            fi
+        done
+        if [[ $in_avail = 0 ]]; then
+            orphaned="${orphaned:+$orphaned }$name"
+        fi
+    done
+    if [[ -n $orphaned ]]; then
+        printf 'Installed skills not in this checkout (will be removed): %s\n\n' "$orphaned"
+    fi
+
+    printf 'Available Skills:\n\n'
+    for ((idx=0; idx<avail_count; idx++)); do
+        name=${avail_names[idx]}
+        if [[ ${avail_selected[idx]} = 1 ]]; then mark=x; else mark=' '; fi
+        tag=
+        if [[ " $installed_skills " = *" $name "* ]]; then
+            if [[ ${avail_selected[idx]} = 1 ]]; then tag=' (installed)'
+            else tag=' (installed -> will remove)'; fi
+        elif [[ ${avail_selected[idx]} = 1 ]]; then
+            tag=' (will install)'
+        fi
+        printf '  [%s] %d. %s%s\n' "$mark" "$((idx+1))" "$name" "$tag"
+        printf '         %s\n\n' "${avail_descs[idx]}"
+    done
+
+    printf 'Enter numbers to toggle (e.g. 1 or 1 2):\n'
+    printf '  [a] Select all\n'
+    printf '  [n] Deselect all\n'
+    printf '  [c] Continue\n'
+    printf '  [q] Cancel\n\n'
+}
+
+prompt_skill_selection() {
+    local input normalized token idx valid_tokens=()
+    selected_skills=
+    selection_cancelled=0
+    registry_changed=0
+
+    discover_skills || return 1
+
+    if [[ $avail_count = 0 ]]; then
+        printf '\nAgentKit Installer\n'
+        printf -- '-----------------------------\n\n'
+        printf 'Branch: %s\n' "$branch"
+        printf 'No selectable skills found in skills/.\n\n'
+        selection_override=1
+        if ! same_skill_set "$selected_skills" "$registry_skills"; then
+            registry_changed=1
+        fi
+        return 0
+    fi
+
+    while :; do
+        print_skill_menu
+        printf 'Selection: '
+        if ! IFS= read -r input; then
+            printf '\n'
+            selection_cancelled=1
+            return 0
+        fi
+        input=${input%$'\r'}
+        # Trim leading and trailing whitespace.
+        input=$(printf %s "$input" | awk '{gsub(/^[[:space:]]+|[[:space:]]+$/, ""); print}')
+        case $input in
+            [aA])
+                for ((idx=0; idx<avail_count; idx++)); do avail_selected[idx]=1; done
+                continue
+                ;;
+            [nN])
+                for ((idx=0; idx<avail_count; idx++)); do avail_selected[idx]=0; done
+                continue
+                ;;
+            [cC])
+                break
+                ;;
+            [qQ])
+                selection_cancelled=1
+                return 0
+                ;;
+            '')
+                printf 'Invalid selection. Enter numbers 1..%d, a, n, c, or q.\n' "$avail_count"
+                continue
+                ;;
+        esac
+
+        normalized=${input//,/ }
+        valid_tokens=()
+        local bad_input=0
+        for token in $normalized; do
+            if [[ ! $token =~ ^[1-9][0-9]*$ ]] || (( token > avail_count )); then
+                bad_input=1
+                break
+            fi
+            valid_tokens[${#valid_tokens[@]}]=$token
+        done
+        if [[ $bad_input = 1 || ${#valid_tokens[@]} = 0 ]]; then
+            printf 'Invalid selection "%s". Enter numbers 1..%d, a, n, c, or q.\n' "$input" "$avail_count"
+            continue
+        fi
+        for token in "${valid_tokens[@]}"; do
+            idx=$((token-1))
+            if [[ ${avail_selected[idx]} = 1 ]]; then
+                avail_selected[idx]=0
+            else
+                avail_selected[idx]=1
+            fi
+        done
+    done
+
+    for ((idx=0; idx<avail_count; idx++)); do
+        if [[ ${avail_selected[idx]} = 1 ]]; then
+            selected_skills="${selected_skills:+$selected_skills }${avail_names[idx]}"
+        fi
+    done
+    selection_override=1
+    if ! same_skill_set "$selected_skills" "$registry_skills"; then
+        registry_changed=1
+    fi
+    return 0
+}
+
+confirm_install_plan() {
+    local answer
+    printf '\nInstallation Plan Summary\n'
+    printf -- '-----------------------------\n'
+    printf 'Planned file changes: %d\n' "$n"
+    if [[ -n ${skills_to_install:-} ]]; then
+        printf 'Skills to install: %s\n' "$skills_to_install"
+    fi
+    if [[ -n ${skills_to_remove:-} ]]; then
+        printf 'Skills to remove: %s\n' "$skills_to_remove"
+    fi
+    if [[ ${registry_changed:-0} = 1 ]]; then
+        printf 'Skill registry: config/skills.conf will be updated\n'
+    fi
+    printf '\nApply these changes? [y/N]: '
+    if ! IFS= read -r answer; then
+        printf '\n'
+        return 1
+    fi
+    answer=${answer%$'\r'}
+    answer=$(printf %s "$answer" | awk '{gsub(/^[[:space:]]+|[[:space:]]+$/, ""); print}')
+    case $answer in
+        [yY]|[yY][eE][sS]) return 0 ;;
+        *) return 1 ;;
+    esac
+}

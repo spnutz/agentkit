@@ -35,16 +35,18 @@ flowchart LR
 | codex/AGENTS.md | Codex commit attribution |
 | agy/AGENTS.md | Reserved Antigravity guidance |
 | scripts/common.sh | Planning, rendering, integrity checks, backup and writes |
+| scripts/interactive.sh | Interactive skill discovery, selection prompt and confirmation (checkout only) |
 | scripts/doctor.sh | Read-only diagnostics |
 | scripts/handoff.sh | Save and read a local worktree handoff |
 | tests/smoke.sh | Disposable HOME, Git worktrees and mock tools |
 | tests/handoff.sh | Handoff storage and installer regression tests |
+| tests/interactive.sh | Interactive selection, CLI modes and registry rollback regression tests |
 
 The installer concatenates the five shared files in table order and appends the relevant agent file. It inserts the text between `<!-- agentkit:start -->` and `<!-- agentkit:end -->` in each target. Keep these markers reserved. Edit rules in source and personal text outside the markers. A Markdown link alone cannot guarantee inclusion.
 
 - Codex uses `$CODEX_HOME/AGENTS.md` (default `~/.codex/AGENTS.md`). Keep CODEX_HOME consistent for updates and removal. A nonempty global AGENTS.override.md takes priority. Codex checks override, normal and configured fallback names from the Git root down to the launch directory. More specific instructions take priority. The default project budget is 32 KiB. See [Codex discovery](https://developers.openai.com/codex/guides/agents-md/).
 - Antigravity uses `~/.gemini/AGENTS.md`. Review other GEMINI.md, config and plugin rules for conflicts. Project rules include AGENTS.md, GEMINI.md and .agents/rules along the path to the Git root. Launch in the relevant directory. Avoid relying on identical conflict resolution across tools. Keep each rule below 24,000 bytes. See [Google rules](https://antigravity.google/docs/rules/).
-- Shared files and the two scripts are copied under `~/.agentkit/` with relative paths preserved. The v3 manifest starts with a SHA-256 digest of the entire remaining TSV payload. The payload includes the branch, revision, UTC time, paths, snapshot and block hashes, original prefix hashes, creation flags and separator types. Validation requires every snapshot and at least one agent record. Hashes detect drift and do not authenticate a malicious local change.
+- Shared files and three scripts (`scripts/common.sh`, `scripts/doctor.sh` and `scripts/handoff.sh`) are copied under `~/.agentkit/` with relative paths preserved (`scripts/interactive.sh` remains checkout-only). The v3 manifest starts with a SHA-256 digest of the entire remaining TSV payload. The payload includes the branch, revision, UTC time, paths, snapshot and block hashes, original prefix hashes, creation flags and separator types. Validation requires every snapshot and at least one agent record. Hashes detect drift and do not authenticate a malicious local change.
 
 ## Operate
 
@@ -53,16 +55,27 @@ Use a named Git branch at the checkout root. An unborn branch works. Review unco
 ```bash
 ./tests/smoke.sh
 ./tests/handoff.sh
+./tests/interactive.sh
+./install.sh --help
 ./install.sh --dry-run
 ./install.sh
+./install.sh --non-interactive
 ./scripts/doctor.sh
 ```
 
-Review the preview before applying. Preview labels are CREATE, UPDATE, UNCHANGED, DELETE and SKIP. Missing agents without an ownership record are skipped. Previously installed targets remain tracked and are checked even if the CLI disappears. Both source adapters must be valid regular text files. The bundled Gemini.app helper is detected even outside PATH. AgentKit never installs binaries or changes shell settings. Check versions separately with `codex --version` and `agy --version` or `/Applications/Gemini.app/Contents/Helpers/agy --version`. Doctor avoids invoking agents to prevent startup writes. Doctor reports a summary of static checks and does not print proposed writes. PASS indicates a static check, WARNING requests review and FAIL blocks the operation. Exit codes are 0 for success including warnings, 1 for normal failures and 2 for invalid arguments. Underlying utility errors may propagate.
+Installer modes:
 
-For updates, repeat the preview and install commands and start new sessions. Run `~/.agentkit/scripts/doctor.sh` to check installed files without the checkout. Run the source doctor to compare with current files.
+- `./install.sh` runs interactively when stdin and stdout are a TTY. It discovers valid skills under `skills/`, pre-selects entries from `config/skills.conf`, lets you toggle numbers (for example `1` or `1 2`), select all (`a`), deselect all (`n`), continue (`c`) or cancel (`q`), displays the full installation plan (including any skills to be removed), and asks `Apply these changes? [y/N]` (default `No`) before modifying any file. When confirmed and applied, selection changes are persisted atomically back to `config/skills.conf` as the final step of the same backup/rollback transaction. If the selection did not change, `config/skills.conf` is left untouched.
+- Without a TTY, `./install.sh` exits with status `1` instead of hanging or applying unintended changes. Use `--non-interactive` or `--dry-run` in scripts and automation.
+- `./install.sh --dry-run` previews changes from the current `config/skills.conf` without prompting or modifying files.
+- `./install.sh --non-interactive` applies the current `config/skills.conf` without prompting. Combine with `--dry-run` to preview non-interactively.
+- `./install.sh --help` (or `-h`) prints supported options and exits `0`.
 
-Keep common defaults on main. Merge reviewed changes into machine/mac-personal or future machine/windows-personal and machine/work branches. Use a separate worktree per machine branch if convenient. Only explicit installation changes the active snapshot. Never commit credentials or company data on any branch. Backups may contain private instructions. Keep the entire runtime directory private.
+Review the preview before applying. Preview labels are CREATE, UPDATE, UNCHANGED, DELETE and SKIP. Missing agents without an ownership record are skipped. Previously installed targets remain tracked and are checked even if the CLI disappears. Both source adapters must be valid regular text files. The bundled Gemini.app helper is detected even outside PATH. AgentKit never installs binaries or changes shell settings. Check versions separately with `codex --version` and `agy --version` or `/Applications/Gemini.app/Contents/Helpers/agy --version`. Doctor avoids invoking agents to prevent startup writes. Doctor reports a summary of static checks and does not print proposed writes. PASS indicates a static check, WARNING requests review and FAIL blocks the operation. Exit codes are 0 for success including warnings (or interactive cancellation), 1 for normal failures (including non-TTY interactive invocation) and 2 for invalid arguments. Underlying utility errors may propagate.
+
+For updates, run `./install.sh` (interactive) or `./install.sh --dry-run` followed by `./install.sh --non-interactive`, then start new sessions. Run `~/.agentkit/scripts/doctor.sh` to check installed files without the checkout. Run the source doctor to compare with current files.
+
+Keep common defaults on `main` with no skills enabled by default. Merge reviewed changes into machine branches (such as `machine/p-mac`, `machine/mac-personal` or future `machine/work` branches) and run `./install.sh` there to choose and persist machine-specific skills in `config/skills.conf`. AgentKit never commits or pushes changes automatically—review `git diff config/skills.conf` before committing. Use a separate worktree per machine branch if convenient. Only explicit installation changes the active snapshot. Never commit credentials or company data on any branch. Backups may contain private instructions. Keep the entire runtime directory private.
 
 ## Removal and recovery
 
@@ -116,7 +129,7 @@ header, followed by a nonempty body. The installer checks this shape without
 parsing full YAML.
 Only SKILL.md is copied. Additional source files are ignored.
 
-Run `./install.sh --dry-run`, review every change, then run `./install.sh`.
+Run `./install.sh` in a terminal to select skills interactively (which previews the plan, asks for confirmation, installs selected skills and updates `config/skills.conf`), or edit `config/skills.conf` manually and run `./install.sh --dry-run` followed by `./install.sh --non-interactive`.
 Each selected skill gets two managed files under `~/.agents/skills/<name>/`:
 
 - `SKILL.md` is a snapshot of the selected source.
@@ -132,7 +145,7 @@ read v3. Use the updated scripts on each machine branch. Source doctor checks
 registry drift. Installed doctor checks recorded files without a checkout.
 Neither proves CLI loading.
 
-Remove a registry line and reinstall to back up and delete its verified files.
+Deselect a skill interactively in `./install.sh`, or remove its line from `config/skills.conf` and run `./install.sh --non-interactive`, to back up and delete its verified files.
 Uninstall uses the manifest independently of the registry or CLI availability.
 Empty directories remain. Before adding a new skill, AgentKit accepts only an
 absent or readable, empty destination, optionally with an empty `agents/`
@@ -147,8 +160,7 @@ sensitive content in skills.
 
 ## Project handoffs
 
-Add `agentkit-handoff` and `agentkit-resume` to `config/skills.conf` to opt in,
-then preview and apply the installation. From a named Git branch, invoke
+Enable `agentkit-handoff` and `agentkit-resume` interactively via `./install.sh`, or add them to `config/skills.conf` and run `./install.sh --dry-run` followed by `./install.sh --non-interactive`. From a named Git branch, invoke
 `$agentkit-handoff` in Codex or `/agentkit-handoff` in Antigravity to save a
 summary. Invoke `$agentkit-resume` or `/agentkit-resume` to read that summary
 in another session.
