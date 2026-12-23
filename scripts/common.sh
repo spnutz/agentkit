@@ -6,6 +6,7 @@ umask 077
 start='<!-- agentkit:start -->'
 end='<!-- agentkit:end -->'
 files=(shared/AGENTS.md shared/rules/{general,coding,git,security}.md scripts/common.sh scripts/doctor.sh)
+handoff_helper=scripts/handoff.sh
 skill_pattern='^[a-z0-9]+(-[a-z0-9]+)*$'
 skill_limit=64
 fail() { echo "[FAIL] $*"; errors=$((errors+1)); }
@@ -235,7 +236,7 @@ apply_changes() {
             printf %s "${new[i]}" > "$tmp"
             mode=600
             if [[ ${existed[i]} = 1 ]]; then mode=$(stat -f %Lp "$p")
-            elif [[ $p = "$base/scripts/doctor.sh" ]]; then mode=700; fi
+            elif [[ $p = "$base/scripts/doctor.sh" || $p = "$base/$handoff_helper" ]]; then mode=700; fi
             chmod "$mode" "$tmp"
         fi
         unchanged || { fail "Destination changed $p"; exit 1; }
@@ -325,15 +326,16 @@ plan_skills() {
 }
 manifest_skills() {
     # Return only names with a complete document and policy pair.
-    printf %s "$previous" | awk -F '\t' -v count="${#files[@]}" -v slug="$skill_pattern" -v limit="$skill_limit" '
+    printf %s "$previous" | awk -F '\t' -v count="${#files[@]}" -v helper="$handoff_helper" -v slug="$skill_pattern" -v limit="$skill_limit" '
         NR==1 {
             if ($2=="" || $3=="" || $4=="") exit 1
-            if ($1=="v3" && NF==5 && $5 ~ /^(0|[1-9][0-9]*)$/) expected=$5
+            if ($1=="v3" && NF==5 && $5 ~ /^(0|[1-9][0-9]*)$/) {version=3; expected=$5}
             else if ($1!="v2" || NF!=4) exit 1
             next
         }
         NF!=6 || seen[$1]++ || $2=="" || $3=="" || $4=="" || $5=="" {exit 1}
         $1=="codex" || $1=="agy" {agents++; next}
+        $1==helper {if (version!=3) exit 1; next}
         /^skills\// {
             split($1,p,"/")
             name=p[2]
@@ -393,7 +395,7 @@ run() {
         fi
         pass "Installed ${previous%%$'\n'*}"
     elif [[ $op = uninstall ]]; then
-        for f in "${files[@]}"; do
+        for f in "${files[@]}" "$handoff_helper"; do
             [[ ! -e $base/$f && ! -L $base/$f ]] || { fail "Missing manifest. Recover matching state from $base/backups"; exit 1; }
         done
         for f in "$codex_dir/AGENTS.md" "$HOME/.gemini/AGENTS.md"; do
@@ -427,6 +429,13 @@ run() {
         plan_file "$f" "$base/$f" 1 "${sources[index]-}"
         index=$((index+1))
     done
+    helper_source=
+    if [[ $source_ok = 1 ]]; then
+        load "$root/$handoff_helper" && [[ $present = 1 && -n $value ]] ||
+            { fail "Check source $handoff_helper"; exit 1; }
+        helper_source=$value
+    fi
+    plan_file "$handoff_helper" "$base/$handoff_helper" 1 "$helper_source"
     plan_file codex "$codex_dir/AGENTS.md" "$c"
     plan_file agy "$HOME/.gemini/AGENTS.md" "$a"
     plan_skills
