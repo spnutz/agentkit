@@ -168,7 +168,19 @@ check covers the current commit, Git status, and staged and unstaged tracked
 changes. It does not track edits to an untracked file that stays at the same
 path. Verify the live worktree before resuming.
 
-The helper refuses damaged notes and serializes saves with a lock beside the
+Each save keeps the previous valid note as a backup in `backups/` beside
+`latest.md` and retains the newest three. The helper refuses damaged notes and
+never replaces or deletes one on its own. To recover, run `handoff.sh backups`
+to list the notes (1 is newest). `handoff.sh recover N` previews backup N and
+exits 5 without changing anything. After you approve it, run
+`handoff.sh recover N --approve <checksum>` with the checksum from the preview.
+The helper verifies the backup, copies a damaged note to `corrupt/` for
+troubleshooting (a valid note becomes a backup), replaces `latest.md`
+atomically and checks the Git state again. Exit 4 means the recovered note is
+stale. Unusable backups move to `corrupt/` on the next save. Delete `corrupt/`
+files yourself when you no longer need them.
+
+Saves and recoveries are serialized with a lock beside the
 note. If interrupted, check for a running writer before removing an empty
 stale `.write-lock` directory. Uninstall removes the helper and installed
 skills and preserves saved notes. Upgrade from PR 1 with the updated installer.

@@ -120,6 +120,100 @@ wait "$writer"
 status_is 0 "$helper" show
 cmp "$fixture/output" "$fixture/replacement"
 
+# Rolling backups, explicit recovery and failure handling.
+cd "$project"
+git symbolic-ref HEAD refs/heads/topic/rotation
+touch "$fixture/marker"; sleep 1
+for v in 1 2 3 4 5; do
+    printf 'version %s\n' "$v" > "$fixture/v$v"
+    "$helper" save < "$fixture/v$v" > /dev/null
+done
+rot_note=$(find "$HOME/.agentkit/handoffs" -name latest.md -type f -newer "$fixture/marker")
+rot=$(dirname "$rot_note")
+[[ $(ls "$rot/backups" | wc -l | tr -d ' ') = 3 ]]
+[[ $(ls "$rot/backups" | tr '\n' ' ') = '000002.md 000003.md 000004.md ' ]]
+grep -q 'version 2' "$rot/backups/000002.md"
+grep -q 'version 4' "$rot/backups/000004.md"
+! grep -q 'version 1' "$rot/backups"/*.md
+[[ $(stat -f %Lp "$rot/backups") = 700 && $(stat -f %Lp "$rot/backups/000004.md") = 600 ]]
+status_is 0 "$helper" backups
+grep -q '^Latest: valid' "$fixture/output"
+grep -q '^Backups: 3' "$fixture/output"
+status_is 0 "$helper" show
+cmp "$fixture/output" "$fixture/v5"
+
+# A damaged latest note is never replaced silently.
+cp "$rot_note" "$fixture/rot-good"
+printf 'bad' >> "$rot_note"
+cp "$rot_note" "$fixture/rot-bad"
+backups_before=$(cat "$rot/backups"/*.md | shasum -a 256)
+status_is 1 "$helper" show
+grep -q 'backups' "$fixture/error"
+status_is 1 "$helper" save < "$fixture/draft"
+cmp "$rot_note" "$fixture/rot-bad"
+[[ $(cat "$rot/backups"/*.md | shasum -a 256) = "$backups_before" ]]
+status_is 0 "$helper" backups
+grep -q '^Latest: UNUSABLE' "$fixture/output"
+
+# Recovery needs a preview, an exact approval and a usable backup.
+status_is 5 "$helper" recover 1
+grep -q 'version 4' "$fixture/output"
+approve=$(sed -n 's/^Backup 1 checksum //p' "$fixture/output")
+[[ $approve =~ ^[a-f0-9]{64}$ ]]
+cmp "$rot_note" "$fixture/rot-bad"
+status_is 2 "$helper" recover 0
+status_is 2 "$helper" recover 1 --approve
+status_is 1 "$helper" recover 4 --approve "$approve"
+status_is 1 "$helper" recover 1 --approve "$(printf '%064d' 0)"
+grep -q 'does not match' "$fixture/error"
+cmp "$rot_note" "$fixture/rot-bad"
+
+# Failures leave the damaged note and backups untouched.
+mkdir "$rot/.write-lock"
+status_is 1 "$helper" recover 1 --approve "$approve"
+grep -q 'holds the lock' "$fixture/error"
+rmdir "$rot/.write-lock"
+printf '#!/bin/sh\nexit 1\n' > "$fixture/bin/cp"; chmod 755 "$fixture/bin/cp"
+status_is 1 "$helper" recover 1 --approve "$approve"
+rm "$fixture/bin/cp"
+cmp "$rot_note" "$fixture/rot-bad"
+[[ ! -e $rot/.write-lock && -z $(find "$rot" -name '.latest.*' -o -name '.new.*') ]]
+[[ $(cat "$rot/backups"/*.md | shasum -a 256) = "$backups_before" ]]
+
+status_is 0 "$helper" recover 1 --approve "$approve"
+cmp "$rot/corrupt/000001-latest.md" "$fixture/rot-bad"
+[[ $(stat -f %Lp "$rot/corrupt") = 700 && $(stat -f %Lp "$rot_note") = 600 ]]
+status_is 0 "$helper" show
+printf 'version 4\n' | cmp - "$fixture/output"
+
+# Recovering a valid latest keeps it as a backup and reports a stale result.
+printf 'modified tracked content\n' > tracked
+status_is 5 "$helper" recover 2
+approve=$(sed -n 's/^Backup 2 checksum //p' "$fixture/output")
+status_is 4 "$helper" recover 2 --approve "$approve"
+grep -q 'Recovered backup 2' "$fixture/output"
+grep -q 'stale' "$fixture/error"
+printf 'initial tracked content\n' > tracked
+[[ $(ls "$rot/backups" | wc -l | tr -d ' ') = 3 ]]
+status_is 0 "$helper" show
+printf 'version 3\n' | cmp - "$fixture/output"
+
+# Unusable backups are listed, refused and moved aside by the next save.
+newest=$(ls "$rot/backups" | tail -n 1)
+printf 'bad' >> "$rot/backups/$newest"
+status_is 0 "$helper" backups
+grep -q 'UNUSABLE' "$fixture/output"
+status_is 5 "$helper" recover 2
+status_is 1 "$helper" recover 1
+grep -q 'unusable' "$fixture/error"
+printf 'version 6\n' > "$fixture/v6"
+"$helper" save < "$fixture/v6" > /dev/null
+[[ ! -e $rot/backups/$newest && -f $rot/corrupt/000002-backup.md ]]
+[[ $(ls "$rot/backups" | wc -l | tr -d ' ') = 3 ]]
+status_is 0 "$helper" show
+cmp "$fixture/output" "$fixture/v6"
+git symbolic-ref HEAD refs/heads/topic/first
+
 cd "$fixture/installer"
 "$HOME/.agentkit/scripts/doctor.sh" > "$fixture/doctor-log"
 ./uninstall.sh > "$fixture/uninstall-log"
@@ -127,4 +221,4 @@ cd "$fixture/installer"
 ./install.sh > "$fixture/install-log"
 (cd "$project"; status_is 0 "$helper" show)
 cmp "$fixture/output" "$fixture/replacement"
-echo "PASS installed skills, worktree and branch isolation, stale state, unsafe notes, competing saves and uninstall retention"
+echo "PASS installed skills, worktree and branch isolation, stale state, unsafe notes, rolling backups, explicit recovery, competing saves and uninstall retention"
