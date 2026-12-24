@@ -77,6 +77,8 @@ For updates, run `./install.sh` (interactive) or `./install.sh --dry-run` follow
 
 Keep common defaults on `main` with no skills enabled by default. Merge reviewed changes into machine branches (such as `machine/p-mac`, `machine/mac-personal` or future `machine/work` branches) and run `./install.sh` there to choose and persist machine-specific skills in `config/skills.conf`. AgentKit never commits or pushes changes automatically—review `git diff config/skills.conf` before committing. Use a separate worktree per machine branch if convenient. Only explicit installation changes the active snapshot. Never commit credentials or company data on any branch. Backups may contain private instructions. Keep the entire runtime directory private.
 
+See the [installation and branch strategy notes (in Thai)](docs/notes/installation-and-branch-strategy.md) for examples of sharing changes across machines and open questions about skill removal.
+
 ## Removal and recovery
 
 ```bash
