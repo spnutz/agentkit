@@ -45,14 +45,14 @@ run_interactive() {
     printf '%s' "$input" | env AGENTKIT_FORCE_INTERACTIVE=1 ./install.sh > "$t/log" 2>&1
 }
 
-write_manifest() {
-    { shasum -a 256 < "$t/payload" | cut -d' ' -f1; cat "$t/payload"; } > "$m"
-}
-
 # 17. CLI Help & Invalid Arguments
 status_is 0 ./install.sh --help
 grep -q -- '--non-interactive' "$t/log"
 grep -q -- '--dry-run' "$t/log"
+grep -q -- '--allow-prune' "$t/log"
+status_is 2 ./install.sh --allow-prune
+status_is 2 ./install.sh --non-interactive --allow-prune --allow-prune
+status_is 2 ./install.sh --non-interactive --allow-prune --help
 status_is 0 ./install.sh -h
 status_is 2 ./install.sh --unknown
 status_is 2 ./install.sh extra
@@ -95,6 +95,12 @@ grep -q 'Read the latest AgentKit handoff' "$t/log"
 grep -q 'Invalid selection' "$t/log"
 grep -q 'Installation cancelled' "$t/log"
 assert_state "$s" "$HOME" "$r/config"
+for num in 01 9223372036854775808 18446744073709551617 "$(printf '%0300d' 1 | tr 0 9)"; do
+    run_interactive "2 $num"$'\nc\nn\n'
+    grep -q 'Invalid selection' "$t/log"
+    assert_absent 'Skills to install:' "$t/log"
+    assert_state "$s" "$HOME" "$r/config"
+done
 # EOF at selection prompt cancels without mutation
 run_interactive ''
 grep -q 'Installation cancelled' "$t/log"
@@ -156,7 +162,7 @@ echo "PASS non-interactive installation"
 
 # 14. Existing v3 Installation: remove a skill (clear removal warning before confirm) & add another
 mkdir -p "$r/skills/zeta"
-printf '%s\n' --- 'name: zeta' 'description: Synthetic zeta skill' --- 'Zeta body.' > "$r/skills/zeta/SKILL.md"
+printf '%s\n' --- 'name: zeta' 'description: "Synthetic zeta skill"' 'allowed-tools: Read' 'metadata:' '  owner: example' --- 'Zeta body.' > "$r/skills/zeta/SKILL.md"
 # Currently selected: 1=agentkit-handoff, 2=agentkit-resume, 3=zeta (unselected)
 # Toggle 2 off and 3 on via comma-separated input: 2,3
 run_interactive $'2,3\nc\ny\n'
@@ -205,12 +211,32 @@ echo "PASS manifest and registry rollback, backup integrity and transaction clea
 
 # Machine branch switching: installed skill missing from another branch is clearly listed for removal
 git symbolic-ref HEAD refs/heads/machine/test
-rm -rf "$r/skills/zeta"
 printf '# One skill directory name per line.\nagentkit-handoff\n' > "$reg"
-run_interactive $'c\ny\n'
+s=$(snapshot_state "$HOME" "$r/config")
+# Damaged installed sources must fail before the menu can accept q or EOF.
+mv skills/zeta/SKILL.md "$t/zeta"
+status_is 1 env AGENTKIT_FORCE_INTERACTIVE=1 ./install.sh < /dev/null
+assert_absent 'Selection:|^(CREATE|UPDATE|DELETE) ' "$t/log"
+assert_state "$s" "$HOME" "$r/config"
+printf '%s\n' --- 'name: zeta' 'description: first' 'description: second' --- body > skills/zeta/SKILL.md
+status_is 1 env AGENTKIT_FORCE_INTERACTIVE=1 ./install.sh <<< q
+grep -q 'Check skills/zeta/SKILL.md' "$t/log"
+assert_absent 'Selection:|^(CREATE|UPDATE|DELETE) ' "$t/log"
+assert_state "$s" "$HOME" "$r/config"
+echo "PASS damaged unregistered installed skills block discovery before selection"
+rm -rf "$r/skills/zeta"
+for answer in '' $'\n' $'n\n' $'maybe\n' $'y\nn\n' $'y\n'; do
+    run_interactive $'1 2\nc\n'"$answer"
+    grep -Fq 'Prune these managed skills? [y/N]' "$t/log"
+    grep -q 'Skills to remove: agentkit-handoff' "$t/log"
+    grep -q 'Skills to install: agentkit-resume' "$t/log"
+    grep -q 'Prune candidates: zeta' "$t/log"
+    grep -q 'Installation cancelled' "$t/log"
+    assert_state "$s" "$HOME" "$r/config"
+done
+run_interactive $'c\nyes\ny\n'
 grep -q 'Changing installed branch' "$t/log"
-grep -q 'Installed skills not in this checkout (will be removed): zeta' "$t/log"
-grep -q 'Skills to remove: zeta' "$t/log"
+grep -q 'Prune candidates: zeta' "$t/log"
 [[ ! -e $dest/zeta/SKILL.md && ! -e $dest/zeta/agents/openai.yaml ]]
 git symbolic-ref HEAD refs/heads/main
 echo "PASS machine branch switching removes orphaned skill after explicit confirmation"
@@ -222,7 +248,7 @@ printf '# One skill directory name per line. No skills enabled by default.\n' > 
 # Convert installed v3 (0 skills) to legacy v2 manifest (without scripts/handoff.sh)
 rm "$b/scripts/handoff.sh"
 tail -n +2 "$m" | awk 'BEGIN {FS=OFS="\t"} NR==1 {$1="v2"; NF=4} $1!="scripts/handoff.sh" {print}' > "$t/payload"
-write_manifest
+write_manifest "$t/payload" "$m"
 run_interactive $'1 2\nc\ny\n'
 grep -q 'Installed manifest: v2 (upgrade to v3)' "$t/log"
 grep -q '^v3' "$m"

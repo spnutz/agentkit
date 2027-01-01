@@ -47,3 +47,141 @@ grep -Fqx "CREATE $HOME/.agents/skills/agentkit-resume/SKILL.md" "$t/log"
 assert_absent 'aaa-local|agentkit-handoff/SKILL.md' "$t/log"
 assert_state "$before" "$HOME" "$PWD/config"
 echo "PASS selected skill preview without registry or runtime writes"
+
+reject_install() {
+    local state status=0
+    state=$(snapshot_state "$HOME" config)
+    ./install.sh "$@" > "$t/log" 2>&1 || status=$?
+    [[ $status = 1 ]]
+    assert_state "$state" "$HOME" config
+}
+reject_source() {
+    reject_install "$@"
+    assert_absent '^(CREATE|UPDATE|DELETE) ' "$t/log"
+    grep -q '^\[FAIL\].*skills' "$t/log"
+}
+
+./install.sh --non-interactive > "$t/log"
+dest=$HOME/.agents/skills/agentkit-resume
+doc=$dest/SKILL.md
+policy=$dest/agents/openai.yaml
+reg=config/skills.conf
+allow=(--non-interactive --allow-prune)
+mv skills "$t/sources"
+reject_source --dry-run
+printf '# machine selection\n' > "$reg"
+reject_source --non-interactive
+reject_source "${allow[@]}"
+AGENTKIT_FORCE_INTERACTIVE=1 reject_source < /dev/null
+ln -s "$t/sources" skills
+reject_source "${allow[@]}"
+rm skills
+touch skills
+reject_source "${allow[@]}"
+rm skills
+mv "$t/sources" skills
+for mode in 100 400; do
+    chmod "$mode" skills
+    reject_source "${allow[@]}"
+    chmod 700 skills
+done
+cat > "$t/bin/ls" <<'MOCK'
+#!/bin/bash
+if [[ ${!#} = "$PWD/skills" ]]; then exit 1; fi
+exec /bin/ls "$@"
+MOCK
+chmod +x "$t/bin/ls"
+reject_source "${allow[@]}"
+rm "$t/bin/ls"
+echo "PASS missing, unsafe, inaccessible and unlistable roots"
+
+src=skills/agentkit-resume
+# Removing a valid skill from the registry needs no prune authorization.
+./install.sh --non-interactive > "$t/log"
+assert_absent 'Prune candidates:' "$t/log"
+[[ ! -e $doc && ! -e $policy ]]
+grep -Fxq '# machine selection' "$reg"
+printf 'agentkit-resume\n' > "$reg"
+./install.sh --non-interactive > "$t/log"
+cmp "$src/SKILL.md" "$doc"
+[[ -f $policy ]]
+echo "PASS explicit registry deselection without prune authorization"
+
+mv "$src/SKILL.md" "$t/original"
+for header in 'description: >' 'description: "unfinished' $'description: Test\nname: agentkit-resume'; do
+    printf '%s\n' --- 'name: agentkit-resume' "$header" --- body > "$src/SKILL.md"
+    reject_source "${allow[@]}"
+done
+echo "PASS malformed selected metadata prevents planning even with prune authorization"
+rm "$src/SKILL.md"
+printf '# machine selection\n' > "$reg"
+# An invalid installed source is not an orphan, even after registry removal.
+reject_source "${allow[@]}"
+printf 'agentkit-handoff\nagentkit-resume\n' > "$reg"
+reject_source "${allow[@]}"
+AGENTKIT_FORCE_INTERACTIVE=1 reject_source < /dev/null
+ln -s "$t/original" "$src/SKILL.md"
+reject_source "${allow[@]}"
+rm "$src/SKILL.md"
+mv "$t/original" "$src/SKILL.md"
+chmod 000 "$src/SKILL.md"
+reject_source "${allow[@]}"
+chmod 600 "$src/SKILL.md"
+chmod 100 "$src"
+reject_source "${allow[@]}"
+chmod 700 "$src"
+mv skills "$t/sources"
+mkdir skills
+reject_source "${allow[@]}"
+printf '# local selection\n' > "$reg"
+before=$(snapshot_state "$HOME" config)
+printf '\n' | env AGENTKIT_FORCE_INTERACTIVE=1 ./install.sh > "$t/log"
+grep -Fq 'Prune these managed skills? [y/N]' "$t/log"
+assert_state "$before" "$HOME" config
+assert_read_only ./install.sh --dry-run > "$t/log"
+grep -q 'Prune candidates: agentkit-resume' "$t/log"
+reject_install --non-interactive
+grep -q -- '--allow-prune' "$t/log"
+assert_read_only ./scripts/doctor.sh > "$t/log"
+echo "PASS invalid selections and empty discovery with installed skills"
+
+manifest=$HOME/.agentkit/manifest.tsv
+cp "$manifest" "$t/valid"
+echo corrupt >> "$manifest"
+reject_install "${allow[@]}"
+grep -q 'corrupt manifest' "$t/log"
+# Even a correctly checksummed manifest needs valid snapshot ownership.
+tail -n +2 "$t/valid" | awk -F '\t' 'BEGIN {OFS=FS}
+    $1=="skills/agentkit-resume/SKILL.md" {$4=0} {print}' > "$t/payload"
+write_manifest "$t/payload" "$manifest"
+reject_install "${allow[@]}"
+grep -q 'Restore snapshot ownership' "$t/log"
+cp "$t/valid" "$manifest"
+for file in "$doc" "$policy"; do
+    cp "$file" "$t/saved"
+    echo edited >> "$file"
+    reject_install "${allow[@]}"
+    grep -q 'Review modified snapshot' "$t/log"
+    cp "$t/saved" "$file"
+done
+echo private > "$dest/agents/.personal"
+cp "$policy" "$t/policy"
+./install.sh "${allow[@]}" > "$t/log"
+backup=$(sed -n 's/^Backup //p' "$t/log")
+for file in "$doc" "$policy"; do
+    id=$(awk -F '\t' -v p="$file" '$2==p {print $1}' "$backup/index.tsv")
+    [[ $id =~ ^[0-9]+$ && ! -e $file ]]
+    if [[ $file = "$doc" ]]; then cmp "$backup/$id" "$t/sources/agentkit-resume/SKILL.md"
+    else cmp "$backup/$id" "$t/policy"; fi
+done
+grep -Fxq private "$dest/agents/.personal"
+grep -Fxq '# local selection' "$reg"
+assert_read_only ./install.sh --non-interactive > "$t/log"
+rmdir skills
+assert_read_only "$HOME/.agentkit/scripts/doctor.sh" > "$t/log"
+./uninstall.sh > "$t/log"
+grep -Fxq private "$dest/agents/.personal"
+mkdir skills
+./install.sh --non-interactive > "$t/log"
+grep -Fq '[PASS] install completed' "$t/log"
+echo "PASS authorized prune, drift protection, backup bytes and unmanaged content"

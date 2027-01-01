@@ -8,6 +8,11 @@ assert_absent() {
     fi
 }
 
+write_manifest() {
+    local payload=$1 destination=$2
+    { shasum -a 256 < "$payload" | cut -d' ' -f1; cat "$payload"; } > "$destination"
+}
+
 copy_installer_fixture() {
     local target=$1
     cp -R shared scripts codex agy install.sh uninstall.sh "$target/"
