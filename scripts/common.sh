@@ -268,19 +268,51 @@ available_skill_dir() {
         [[ $item = "$dir/agents" || ( ! -e $item && ! -L $item ) ]] || return 1
     done
 }
+validate_skill_root() {
+    local dir=$root/skills
+    # A failed glob can look identical to an empty directory in Bash 3.2.
+    if ! safe "$dir" || [[ ! -d $dir || ! -r $dir || ! -x $dir ]] ||
+        ! ls -A "$dir" >/dev/null; then
+        fail "Inspect skills directory $dir"
+        return 1
+    fi
+}
+load_skill_source() {
+    local dir=$root/skills/$1
+    [[ -d $dir && -r $dir && -x $dir ]] &&
+        load "$dir/SKILL.md" && [[ $present = 1 ]] && valid_skill_doc "$1"
+}
 valid_skill_doc() {
-    # Check the minimal front matter, without interpreting YAML.
+    # Validate the curated header shape. Agent-specific values remain opaque.
     printf %s "$value" | awk -v name="$1" '
+        function valid_description(text) {
+            if (text ~ /[[:cntrl:]]/) return 0
+            sub(/[[:space:]]+$/, "", text)
+            if (text ~ /^"/) return text ~ /^"([^"\\]|\\.)+"$/ && text !~ /^"[[:space:]]*"$/
+            if (text ~ /^\047/) return text ~ /^\047([^\047]|\047\047)+\047$/ && text !~ /^\047[[:space:]]*\047$/
+            return text != "" && text !~ /^[#|>!&*{}\[\],%@`]/ && text !~ /^[-?]( |$)/ &&
+                text !~ /:[[:space:]]|:$/ &&
+                text !~ /[[:space:]]#/ && tolower(text) !~ /^(null|~|true|false)$/
+        }
         /\r/ {exit 1}
         NR==1 {if ($0!="---") exit 1; next}
         closed {if (/[^[:space:]]/) body=1; next}
         /^---$/ {closed=1; next}
-        /^name[[:space:]]*:/ {if ($0!="name: " name || names++) exit 1}
-        /^description[[:space:]]*:/ {
-            if (descriptions++ || !/^description: +[^[:space:]#]/) exit 1
-            if (/^description: +("[[:space:]]*"|\047[[:space:]]*\047)[[:space:]]*(#.*)?$/) exit 1
+        /^[[:space:]]*(#.*)?$/ {next}
+        /^ / {if (!extra) exit 1; next}
+        {
+            if ($0 !~ /^[A-Za-z_][A-Za-z0-9_.-]*:( |$)/) exit 1
+            key=$0
+            sub(/:.*/, "", key)
+            if (seen[key]++) exit 1
+            extra=(key!="name" && key!="description")
+            if (key=="name" && $0!="name: " name) exit 1
+            if (key=="description") {
+                sub(/^description: */, "")
+                if (!valid_description($0)) exit 1
+            }
         }
-        END {if(!names || !descriptions || !body) exit 1}'
+        END {if(!seen["name"] || !seen["description"] || !closed || !body) exit 1}'
 }
 load_registry() {
     local name registry
@@ -299,29 +331,46 @@ load_registry() {
     done <<< "$registry"
     return 0
 }
-plan_skills() {
-    local name key path chosen= doc policy enabled
-    skill_count=0
-    skills_to_install=
-    skills_to_remove=
-    if [[ $source_ok = 1 ]]; then
-        if [[ ${selection_override:-0} = 1 ]]; then
-            for name in ${selected_skills:-}; do
-                if [[ ! $name =~ $skill_pattern || ${#name} -gt $skill_limit || " $chosen " = *" $name "* ]]; then
-                    fail "Invalid or duplicate selected skill"; return
-                fi
-                chosen="${chosen:+$chosen }$name"
-                skill_count=$((skill_count+1))
-            done
-            pass "Selection validated ($skill_count skills)"
-        else
-            load_registry || return
-            chosen=$registry_skills
-            skill_count=$registry_count
-            pass "Registry validated ($skill_count skills)"
-        fi
+prepare_skills() {
+    local name dir
+    chosen=; skill_count=0; skill_docs=()
+    skills_to_install=; skills_to_remove=; prune_candidates=
+    if [[ $source_ok = 0 ]]; then return 0; fi
+    if [[ $selection_override = 1 ]]; then
+        # Discovery may have preceded a long menu interaction.
+        validate_skill_root || return 1
+        chosen=$selected_skills
+    else
+        chosen=$registry_skills
     fi
-    # Both lists contain only validated lowercase slugs.
+    # Registry and menu names are unique, validated slugs. Keep the exact
+    # validated bytes for planning, before queuing even unrelated changes.
+    for name in $chosen; do
+        if ! load_skill_source "$name"; then
+            fail "Check skills/$name/SKILL.md name, description and body"
+            return 1
+        fi
+        skill_docs[skill_count]=$value
+        skill_count=$((skill_count+1))
+    done
+    if [[ $selection_override = 1 ]]; then pass "Selection validated ($skill_count skills)"
+    else pass "Registry validated ($skill_count skills)"; fi
+    for name in $installed_skills; do
+        [[ " $chosen " = *" $name "* ]] && continue
+        dir=$root/skills/$name
+        if [[ ! -e $dir && ! -L $dir && " $registry_skills " != *" $name "* ]]; then
+            prune_candidates="${prune_candidates:+$prune_candidates }$name"
+        elif load_skill_source "$name"; then
+            skills_to_remove="${skills_to_remove:+$skills_to_remove }$name"
+        else
+            fail "Inspect invalid installed skill source skills/$name/SKILL.md"
+            return 1
+        fi
+    done
+    return 0
+}
+plan_skills() {
+    local name key path doc policy enabled idx=0
     policy=$'policy:\n  allow_implicit_invocation: false\n'
     for name in $chosen; do
         key=skills/$name
@@ -332,9 +381,8 @@ plan_skills() {
                 fail "Review existing skill directory $path before installing"; return
             fi
         fi
-        load "$root/$key/SKILL.md" && [[ $present = 1 ]] && valid_skill_doc "$name" ||
-            { fail "Check $key/SKILL.md name, description and body"; return; }
-        doc=$value
+        doc=${skill_docs[idx]}
+        idx=$((idx+1))
         # Publish the invocation policy first and remove it last.
         plan_file "$key/agents/openai.yaml" "$path/agents/openai.yaml" 1 "$policy"
         plan_file "$key/SKILL.md" "$path/SKILL.md" 1 "$doc"
@@ -343,9 +391,6 @@ plan_skills() {
     if [[ $source_ok = 0 ]]; then enabled=1; fi
     for name in $installed_skills; do
         [[ " $chosen " = *" $name "* ]] && continue
-        if [[ $enabled = 0 ]]; then
-            skills_to_remove="${skills_to_remove:+$skills_to_remove }$name"
-        fi
         key=skills/$name
         path=$HOME/.agents/$key
         plan_file "$key/SKILL.md" "$path/SKILL.md" "$enabled"
@@ -390,7 +435,7 @@ load_interactive_helper() {
 }
 run() {
     op=$1; shift
-    dry=; non_interactive=0; interactive=0; show_help=0
+    dry=; non_interactive=0; allow_prune=0; interactive=0; show_help=0
     selection_override=0; selected_skills=; registry_changed=0; selection_cancelled=0
     if [[ $op = install ]]; then
         while [[ $# -gt 0 ]]; do
@@ -401,6 +446,9 @@ run() {
                 --non-interactive)
                     [[ $non_interactive = 0 ]] || exit 2
                     non_interactive=1 ;;
+                --allow-prune)
+                    [[ $allow_prune = 0 ]] || exit 2
+                    allow_prune=1 ;;
                 --help|-h)
                     [[ $show_help = 0 ]] || exit 2
                     show_help=1 ;;
@@ -409,6 +457,7 @@ run() {
             esac
             shift
         done
+        [[ $allow_prune = 0 || $non_interactive = 1 ]] || exit 2
         if [[ $show_help = 1 ]]; then
             if [[ -n $dry || $non_interactive = 1 ]]; then exit 2; fi
             errors=0
@@ -498,14 +547,18 @@ run() {
             if [[ $f = shared/* ]]; then shared+="$value"$'\n'; fi
         done
     fi
-    if [[ $interactive = 1 && $source_ok = 1 ]]; then
+    if [[ $source_ok = 1 ]]; then
+        validate_skill_root || exit 1
         load_registry || exit 1
+    fi
+    if [[ $interactive = 1 && $source_ok = 1 ]]; then
         prompt_skill_selection || exit 1
         if [[ $selection_cancelled = 1 ]]; then
             echo "Installation cancelled. No changes were made."
             return 0
         fi
     fi
+    prepare_skills || exit 1
     manifest=; index=0
     for f in "${files[@]}"; do
         plan_file "$f" "$base/$f" 1 "${sources[index]-}"
@@ -523,6 +576,14 @@ run() {
     plan_skills
     [[ $seen = $(printf %s "$previous" | awk 'END {print NR ? NR-1 : 0}') ]] || fail "Unknown manifest entries"
     [[ $errors = 0 ]] || exit 1
+    if [[ -n $prune_candidates ]]; then
+        echo "Prune candidates: $prune_candidates"
+        echo "Pruning requires separate confirmation or --non-interactive --allow-prune."
+        if [[ $op = install && -z $dry && $interactive = 0 && $allow_prune = 0 ]]; then
+            fail "Pruning not authorized. No changes were made."
+            exit 1
+        fi
+    fi
     if [[ $op = doctor ]]; then
         if [[ $had = 1 ]]; then pass "Manifest and managed files checked"; fi
         if ((n)); then warn "Run install --dry-run to review drift"; fi

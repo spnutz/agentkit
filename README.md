@@ -69,6 +69,7 @@ Installer modes:
 - Without a TTY, `./install.sh` exits with status `1` instead of hanging or applying unintended changes. Use `--non-interactive` or `--dry-run` in scripts and automation.
 - `./install.sh --dry-run` previews changes from the current `config/skills.conf` without prompting or modifying files.
 - `./install.sh --non-interactive` applies the current `config/skills.conf` without prompting. Combine with `--dry-run` to preview non-interactively.
+- If a preview lists **Prune candidates**, review the checkout and registry first. An automated install exits with status 1 without applying any changes unless you explicitly pass `./install.sh --non-interactive --allow-prune` for that run. The flag requires `--non-interactive`.
 - `./install.sh --help` (or `-h`) prints supported options and exits `0`.
 
 Review the preview before applying. Preview labels are CREATE, UPDATE, UNCHANGED, DELETE and SKIP. Missing agents without an ownership record are skipped. Previously installed targets remain tracked and are checked even if the CLI disappears. Both source adapters must be valid regular text files. The bundled Gemini.app helper is detected even outside PATH. AgentKit never installs binaries or changes shell settings. Check versions separately with `codex --version` and `agy --version` or `/Applications/Gemini.app/Contents/Helpers/agy --version`. Doctor avoids invoking agents to prevent startup writes. Doctor reports a summary of static checks and does not print proposed writes. PASS indicates a static check, WARNING requests review and FAIL blocks the operation. Exit codes are 0 for success including warnings (or interactive cancellation), 1 for normal failures (including non-TTY interactive invocation) and 2 for invalid arguments. Underlying utility errors may propagate.
@@ -126,9 +127,27 @@ Ask for a synthetic example and describe one improvement.
 Add `example-review` on its own line in `config/skills.conf`. Names use 1–64
 lowercase ASCII letters and digits with single internal hyphens. Blank lines
 and full-line comments starting with # are ignored. Duplicate names fail.
-Use one matching `name` and one nonempty single-line `description` in the
-header, followed by a nonempty body. The installer checks this shape without
-parsing full YAML.
+AgentKit maintains a curated registry. Review external skills and normalize
+their headers before adding them. Preserve meaningful agent-specific metadata
+and check its behavior in the native agent.
+
+- Use LF line endings. Start the file with `---`, close the header with another
+  `---` on its own line, and include a nonempty Markdown body.
+- Use exactly one unquoted `name: <directory-name>` and one nonempty,
+  single-line `description: <text>`. Use simple plain text or matching single
+  or double quotes. Quote descriptions containing `: ` or an inline comment
+  marker. Avoid block scalars, aliases, collections and control characters.
+- Write unique, unindented top-level keys beginning with an ASCII letter or
+  underscore, followed by letters, digits, underscores, dots or hyphens. Use
+  a space after the colon for inline values. Blank lines and full-line
+  comments are allowed.
+
+The installer checks this limited format with AWK. It preserves the original
+document bytes, including extra fields such as `allowed-tools` and indented
+values under `metadata`. It does not parse full YAML, resolve escapes, validate
+nested keys or enforce agent-specific schemas. Some valid YAML falls outside
+this format. An invalid selection blocks installation.
+
 Only SKILL.md is copied. Additional source files are ignored.
 
 Run `./install.sh` in a terminal to select skills interactively (which previews the plan, asks for confirmation, installs selected skills and updates `config/skills.conf`), or edit `config/skills.conf` manually and run `./install.sh --dry-run` followed by `./install.sh --non-interactive`.
@@ -147,7 +166,21 @@ read v3. Use the updated scripts on each machine branch. Source doctor checks
 registry drift. Installed doctor checks recorded files without a checkout.
 Neither proves CLI loading.
 
-Deselect a skill interactively in `./install.sh`, or remove its line from `config/skills.conf` and run `./install.sh --non-interactive`, to back up and delete its verified files.
+To deselect an available skill, clear it in the menu or remove its registry
+line and run `./install.sh --non-interactive`. AgentKit backs up and deletes
+only the verified managed files. No prune authorization is needed.
+
+An installed skill missing from both the registry and checkout is a prune
+candidate. This includes an empty, readable `skills/` with an empty registry.
+Interactive installation asks `Prune these managed skills? [y/N]` separately
+before the final installation confirmation. Declining either cancels the
+entire plan. Dry-run lists candidates without requiring authorization.
+
+A missing or inaccessible `skills/`, a missing selected skill, or a damaged
+source inside a selected or previously installed skill directory blocks the
+update. Restore the sources and preview again. Prune authorization cannot
+override validation, ownership checks or checksum failures.
+
 Uninstall uses the manifest independently of the registry or CLI availability.
 Empty directories remain. Before adding a new skill, AgentKit accepts only an
 absent or readable, empty destination, optionally with an empty `agents/`

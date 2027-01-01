@@ -140,7 +140,11 @@ bad ./install.sh --non-interactive
 rm skills/alpha/SKILL.md
 mv "$t/doc" skills/alpha/SKILL.md
 cp skills/alpha/SKILL.md "$t/doc"
-for header in $'description: \t' 'description: # empty' 'description: ""' "description: '  '" \
+for header in 'description: "unfinished' "description: 'unfinished" 'description: |-' 'description: >' \
+    'description: "text" junk' 'description: []' 'description: null' $'description: Test\n  name: alpha' \
+    $'description: Test\n  description: duplicate' $'description: Test\n"namespace": invalid' \
+    $'description: Test\nextra: true\nextra: false' $'description: Test\nbad key' \
+    $'description: \t' 'description: # empty' 'description: ""' "description: '  '" \
     $'description: Test\ndescription:' $'description: Test\nname: alpha'; do
     printf '%s\n' --- 'name: alpha' "$header" --- body > skills/alpha/SKILL.md
     bad ./install.sh --non-interactive
@@ -150,6 +154,8 @@ sed 's/name: alpha/name: beta/' "$t/doc" > skills/alpha/SKILL.md
 bad ./install.sh --non-interactive
 sed '$d' "$t/doc" > skills/alpha/SKILL.md
 bad ./install.sh --non-interactive
+printf '%s\n' --- 'name: alpha' 'description: "Valid text"' 'metadata:' '  owner: example' 'allowed-tools: Read' --- body > skills/alpha/SKILL.md
+assert_read_only i --dry-run
 mv "$t/doc" skills/alpha/SKILL.md
 assert_state "$runtime" "$HOME"
 s=$(snapshot_state "$HOME" config)

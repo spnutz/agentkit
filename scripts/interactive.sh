@@ -9,6 +9,7 @@ Install or update AgentKit instructions, helper scripts, and shared skills.
 Options:
   --dry-run          Preview planned changes using current config/skills.conf without modifying files.
   --non-interactive  Apply changes using current config/skills.conf without prompting.
+  --allow-prune      With --non-interactive, authorize removal of verified skills absent from both registry and checkout.
   --help, -h         Show this help message and exit.
 
 Default behavior:
@@ -68,13 +69,6 @@ discover_skills() {
     avail_descs=()
     avail_selected=()
     avail_count=0
-    if [[ ! -e $root/skills ]]; then
-        return 0
-    fi
-    if ! safe "$root/skills/example" || [[ ! -d $root/skills ]]; then
-        fail "Inspect skills directory $root/skills"
-        return 1
-    fi
     for entry in "$root"/skills/*; do
         [[ -e $entry || -L $entry ]] || continue
         if [[ -L $entry ]]; then
@@ -87,7 +81,7 @@ discover_skills() {
             warn "Skipping invalid skill directory skills/$name"
             continue
         fi
-        if ! load "$entry/SKILL.md" || [[ $present != 1 ]] || ! valid_skill_doc "$name"; then
+        if ! load_skill_source "$name"; then
             warn "Skipping invalid skill skills/$name"
             continue
         fi
@@ -157,7 +151,7 @@ print_skill_menu() {
         fi
     done
     if [[ -n $orphaned ]]; then
-        printf 'Installed skills not in this checkout (will be removed): %s\n\n' "$orphaned"
+        printf 'Installed skills unavailable for selection (review required): %s\n\n' "$orphaned"
     fi
 
     printf 'Available Skills:\n\n'
@@ -236,10 +230,16 @@ prompt_skill_selection() {
         esac
 
         normalized=${input//,/ }
+        if [[ $normalized = *[!0-9[:blank:]]* ]]; then
+            printf 'Invalid selection. Enter numbers 1..%d, a, n, c, or q.\n' "$avail_count"
+            continue
+        fi
         valid_tokens=()
         local bad_input=0
         for token in $normalized; do
-            if [[ ! $token =~ ^[1-9][0-9]*$ ]] || (( token > avail_count )); then
+            # Bound the digit count before Bash interprets user input as an integer.
+            if [[ ! $token =~ ^[1-9][0-9]*$ || ${#token} -gt ${#avail_count} ]] ||
+                (( token > avail_count )); then
                 bad_input=1
                 break
             fi
@@ -272,7 +272,6 @@ prompt_skill_selection() {
 }
 
 confirm_install_plan() {
-    local answer
     printf '\nInstallation Plan Summary\n'
     printf -- '-----------------------------\n'
     printf 'Planned file changes: %d\n' "$n"
@@ -285,7 +284,16 @@ confirm_install_plan() {
     if [[ ${registry_changed:-0} = 1 ]]; then
         printf 'Skill registry: config/skills.conf will be updated\n'
     fi
-    printf '\nApply these changes? [y/N]: '
+    if [[ -n $prune_candidates ]]; then
+        printf 'Installed skills absent from this checkout: %s\n' "$prune_candidates"
+        confirm_yes 'Prune these managed skills?' || return 1
+    fi
+    confirm_yes 'Apply these changes?'
+}
+
+confirm_yes() {
+    local answer
+    printf '\n%s [y/N]: ' "$1"
     if ! IFS= read -r answer; then
         printf '\n'
         return 1
