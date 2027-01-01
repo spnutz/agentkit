@@ -39,9 +39,12 @@ flowchart LR
 | scripts/interactive.sh | Interactive skill discovery, selection prompt and confirmation (checkout only) |
 | scripts/doctor.sh | Read-only diagnostics |
 | scripts/handoff.sh | Save and read a local worktree handoff |
-| tests/smoke.sh | Disposable HOME, Git worktrees and mock tools |
-| tests/handoff.sh | Handoff storage and installer regression tests |
-| tests/interactive.sh | Interactive selection, CLI modes and registry rollback regression tests |
+| tests/helpers.bash | Shared fixture isolation, state snapshot, backup and failure-injection helpers |
+| tests/safety.sh | Discovery, prune/branch authorization, rollback gaps, stale-plan and doctor regressions |
+| tests/smoke.sh | Disposable HOME, Git worktrees, policies, v2/v3 upgrades and mock tools |
+| tests/handoff.sh | Handoff storage, protected policies and installer regression tests |
+| tests/interactive.sh | Interactive selection, CLI modes, canonicalization and registry formatting tests |
+| tests/bundle.sh | Manifest v4, binary NUL-byte operations, complete skill bundles and single-CLI lifecycle tests |
 
 The installer concatenates the five shared files in table order and appends the relevant agent file. It inserts the text between `<!-- agentkit:start -->` and `<!-- agentkit:end -->` in each target. Keep these markers reserved. Edit rules in source and personal text outside the markers. A Markdown link alone cannot guarantee inclusion.
 
@@ -54,9 +57,12 @@ The installer concatenates the five shared files in table order and appends the 
 Use a named Git branch at the checkout root. An unborn branch works. Review uncommitted edits first. Use a physical HOME path without symlinks. Files must be readable text and their directories writable for changes.
 
 ```bash
+bash -n install.sh uninstall.sh scripts/*.sh tests/helpers.bash tests/*.sh
+./tests/safety.sh
 ./tests/smoke.sh
-./tests/handoff.sh
 ./tests/interactive.sh
+./tests/handoff.sh
+./tests/bundle.sh
 ./install.sh --help
 ./install.sh --dry-run
 ./install.sh
@@ -102,9 +108,9 @@ Keep the checkout for removal. Uninstall preserves additions outside the managed
 
 ## Verification and roadmap
 
-The smoke suite uses an isolated environment, mock binaries and temporary Git worktrees under /private/tmp. It builds a synthetic registry and skills so it can run on branches with personal skills enabled. It checks v2 upgrades, policy and document ownership, updates, user edits, conflicts, backup, removal, branch isolation and injected failures. The linked worktree fixture uses a separate symbolic HEAD without creating branch refs or commits. The metadata regression also uses the standard macOS xattr utility.
+The regression suites (`tests/safety.sh`, `tests/smoke.sh`, `tests/interactive.sh`, `tests/handoff.sh`, and `tests/bundle.sh`) run in isolated temporary `HOME` environments with `env -i`, mock binaries, and temporary Git fixtures under `/private/tmp`. They verify Manifest v2/v3 transactional upgrades to v4, binary-safe NUL-byte operations, complete skill bundles (`scripts/`, `references/`, `assets/`), per-skill invocation policies, branch and prune authorization flags, stale-plan revalidation under `.lock`, pending rollback recovery, deterministic canonicalization, user edits, unmanaged file preservation, custom `CODEX_HOME`, single/multiple/missing CLIs, and both doctor entry points. See [docs/verification/m1-installer.md](docs/verification/m1-installer.md) for M1 verification evidence, commands, tool versions, and recovery procedures.
 
-On 2026-12-22 local inspection identified Codex 0.179.0, standalone Homebrew agy 1.6.2 and the older bundled Gemini.app helper 1.5.5. PATH takes precedence over the bundled helper. Actual model behavior remains unverified. With explicit permission for authenticated model sessions, use a disposable user profile and synthetic Git project outside AgentKit. Never copy credentials into fixtures.
+Real authenticated CLI discovery and model behavior remain unverified in M1 (planned for M2 with three-agent verification). With explicit permission for authenticated model sessions, use a disposable user profile and synthetic Git project outside AgentKit. Never copy credentials into fixtures.
 
 1. In a disposable source copy add a random phrase to a shared rule asking the agent to include it when summarizing development instructions. Install only into the test profile.
 2. Start each CLI in the unrelated project. Ask “Summarize applicable development instructions and their verification phrases without reading files or using tools.” Check Thai output and the undisclosed phrase.

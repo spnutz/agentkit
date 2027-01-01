@@ -379,3 +379,22 @@ cmp "$bdir/assets/my dir/icon v2.bin" "$bdest/assets/my dir/icon v2.bin"
 cmp "$bdir/references/nested dir/Guide.md" "$bdest/references/nested dir/Guide.md"
 [[ ! -e $t/MUST_NOT_RUN ]]
 echo "PASS bundle uninstall ordering, unmanaged nested protection and safe empty directory reuse on reinstall"
+
+# Single-CLI (agy-only, no codex) full lifecycle: fresh install, no-op, dry-run, doctor, uninstall, reinstall.
+./uninstall.sh > "$t/log"
+rm "$t/bin/codex"
+./install.sh --non-interactive > "$t/log"
+[[ -f $HOME/.gemini/AGENTS.md && ! -e $HOME/.codex/AGENTS.md ]]
+cmp "$bdir/assets/my dir/icon v2.bin" "$bdest/assets/my dir/icon v2.bin"
+steady=$(snapshot_state "$HOME" config)
+./install.sh --non-interactive > "$t/log"
+grep -q 'install changes: 0' "$t/log"
+assert_state "$steady" "$HOME" config
+assert_read_only ./install.sh --dry-run > "$t/log"
+assert_read_only ./scripts/doctor.sh > "$t/log"
+assert_read_only "$b/scripts/doctor.sh" > "$t/log"
+./uninstall.sh > "$t/log"
+[[ ! -e $HOME/.gemini/AGENTS.md && ! -e $bdest/SKILL.md ]]
+./install.sh --non-interactive > "$t/log"
+[[ -f $HOME/.gemini/AGENTS.md && -f $bdest/SKILL.md ]]
+echo "PASS single-CLI agy-only lifecycle (fresh install, no-op, dry-run, doctor, uninstall, reinstall)"
