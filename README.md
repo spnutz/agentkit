@@ -151,17 +151,18 @@ values under `metadata`. It does not parse full YAML, resolve escapes, validate
 nested keys or enforce agent-specific schemas. Some valid YAML falls outside
 this format. An invalid selection blocks installation.
 
-Only SKILL.md is copied. Additional source files are ignored.
+Each skill bundle under `skills/<name>/` contains `SKILL.md` plus optional recursive `scripts/`, `references/`, and `assets/` subdirectories. `agents/openai.yaml` is generated from `config/skill-policies.conf`; committing `skills/<name>/agents/` is rejected as a metadata collision. Symlinks, special files, unsupported top-level entries, unsafe paths, and case-insensitive collisions are rejected before publication. Bundle scripts are never executed by the installer or doctor. Private snapshots use mode `0600` for regular files and `0700` for executable files under `scripts/`. See [skills/README.md](skills/README.md) for full bundle layout and policy rules.
 
 Run `./install.sh` in a terminal to select skills interactively (which previews the plan, asks for confirmation, installs selected skills and updates `config/skills.conf`), or edit `config/skills.conf` manually and run `./install.sh --dry-run` followed by `./install.sh --non-interactive`.
 Each selected skill gets managed files under `~/.agents/skills/<name>/`:
 
-- `SKILL.md` is a snapshot of the selected source.
 - `agents/openai.yaml` is rendered from `config/skill-policies.conf`: `policy.allow_implicit_invocation: false` for `manual` (default for all existing and new skills) or `policy.allow_implicit_invocation: true` for `native`.
+- Supporting files under `assets/`, `references/`, and `scripts/` preserve relative paths, exact binary/text bytes, and private modes (`0600` regular, `0700` executable scripts).
+- `SKILL.md` is a snapshot of the selected source.
 
 Keep selection (`config/skills.conf`) separate from invocation policies (`config/skill-policies.conf`). Each non-comment line in `config/skill-policies.conf` has `<skill-name> <manual|native>`. Duplicate or invalid entries block installation. `agentkit-handoff` and `agentkit-resume` are protected and must remain `manual`. Keep explicit invocation guidance in shared `manual` skills across CLIs with differing metadata support, and verify native CLI behavior separately from generated files. AgentKit follows the principle **standardize at import, validate at installation**.
 
-AgentKit writes the policy before publishing the skill and removes it last.
+AgentKit publishes the policy and supporting resources before `SKILL.md`, and removes `SKILL.md` first, supporting resources next, and policy last.
 If neither CLI is available, install checks any existing managed files and
 skips changes. Run install again with a CLI available to apply registry changes.
 
@@ -171,11 +172,8 @@ To deselect an available skill, clear it in the menu or remove its registry
 line and run `./install.sh --non-interactive`. AgentKit backs up and deletes
 only the verified managed files. No prune authorization is needed.
 
-An installed skill missing from both the registry and checkout is a prune
-candidate. This includes an empty, readable `skills/` with an empty registry.
-Interactive installation asks `Prune these managed skills? [y/N]` separately
-before the final installation confirmation. Declining either cancels the
-entire plan. Dry-run lists candidates without requiring authorization.
+An installed skill missing from both the registry and checkout, or a previously managed bundle resource missing from a selected skill, is a prune candidate. This includes an empty, readable `skills/` with an empty registry.
+Interactive installation asks a separate default-No confirmation before the final installation confirmation. Declining either cancels the entire plan. Dry-run lists candidates without requiring authorization. Non-interactive automation requires `--allow-prune`.
 
 A missing or inaccessible `skills/`, a missing selected skill, or a damaged
 source inside a selected or previously installed skill directory blocks the
@@ -183,9 +181,7 @@ update. Restore the sources and preview again. Prune authorization cannot
 override validation, ownership checks or checksum failures.
 
 Uninstall uses the manifest independently of the registry or CLI availability.
-Empty directories remain. Before adding a new skill, AgentKit accepts only an
-absent or readable, empty destination, optionally with an empty `agents/`
-directory. A conflicting directory, modified file or unsafe link stops installation.
+Empty directories remain and safe empty nested directories can be reused on reinstall. Before adding a new skill, AgentKit accepts only an absent or readable directory tree containing only safe empty subdirectories. A conflicting directory, unmanaged file, modified file or unsafe link stops installation.
 Review the conflict and preserve local edits before retrying.
 
 Test in a disposable profile with new sessions. Invoke `$example-review` in

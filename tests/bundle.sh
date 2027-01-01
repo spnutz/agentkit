@@ -194,3 +194,188 @@ cmp "$t/expected-script" "$backup/$scr_id"
 mv "$t/skills-backup" skills
 mv "$t/reg-backup" "$reg"
 echo "PASS binary NUL-byte files, mode verification, installed doctor, rollback and manifest-only uninstall"
+
+# 4. PR 8: Full skill bundle discovery, ordering, spaces, binary assets, modes,
+# reconciliation (add/update/rename/remove with prune authorization), conflicts,
+# case collisions, special files, rollback, unmanaged nested files and reinstall.
+bdir=skills/full-bundle
+mkdir -p "$bdir/scripts/sub tools" "$bdir/references/nested dir" "$bdir/assets/my dir"
+printf '%s\n' --- 'name: full-bundle' 'description: Complete synthetic bundle' --- 'Bundle body.' > "$bdir/SKILL.md"
+printf '#!/bin/sh\ntouch "%s/MUST_NOT_RUN"\n' "$t" > "$bdir/scripts/sub tools/run helper.sh"
+chmod 755 "$bdir/scripts/sub tools/run helper.sh"
+printf 'helper data\n' > "$bdir/scripts/sub tools/data.txt"
+chmod 644 "$bdir/scripts/sub tools/data.txt"
+printf '# Nested Reference\nSee details.\n' > "$bdir/references/nested dir/Guide.md"
+printf 'PNG\x00\x01\x02\x00\xffDATA' > "$bdir/assets/my dir/icon file.bin"
+printf 'full-bundle\n' > "$reg"
+printf 'agentkit-handoff manual\nagentkit-resume manual\nfull-bundle native\n' > config/skill-policies.conf
+
+# Dry-run verifies ordering: policy and supporting resources BEFORE fresh SKILL.md.
+assert_read_only ./install.sh --dry-run > "$t/log"
+awk '/^CREATE .*\/full-bundle\/agents\/openai\.yaml$/ {pol=NR}
+     /^CREATE .*\/full-bundle\/assets\/my dir\/icon file\.bin$/ {bin=NR}
+     /^CREATE .*\/full-bundle\/references\/nested dir\/Guide\.md$/ {ref=NR}
+     /^CREATE .*\/full-bundle\/scripts\/sub tools\/run helper\.sh$/ {scr=NR}
+     /^CREATE .*\/full-bundle\/SKILL\.md$/ {doc=NR}
+     END {exit !(pol && bin>pol && ref>pol && scr>pol && doc>bin && doc>ref && doc>scr)}' "$t/log"
+
+# Fresh install of complete bundle.
+./install.sh --non-interactive > "$t/log"
+bdest=$dest/full-bundle
+[[ ! -e $t/MUST_NOT_RUN ]]
+cmp "$bdir/SKILL.md" "$bdest/SKILL.md"
+cmp "$bdir/assets/my dir/icon file.bin" "$bdest/assets/my dir/icon file.bin"
+cmp "$bdir/references/nested dir/Guide.md" "$bdest/references/nested dir/Guide.md"
+cmp "$bdir/scripts/sub tools/run helper.sh" "$bdest/scripts/sub tools/run helper.sh"
+cmp "$bdir/scripts/sub tools/data.txt" "$bdest/scripts/sub tools/data.txt"
+[[ $(stat -f %Lp "$bdest/SKILL.md") = 600 ]]
+[[ $(stat -f %Lp "$bdest/agents/openai.yaml") = 600 ]]
+[[ $(stat -f %Lp "$bdest/assets/my dir/icon file.bin") = 600 ]]
+[[ $(stat -f %Lp "$bdest/references/nested dir/Guide.md") = 600 ]]
+[[ $(stat -f %Lp "$bdest/scripts/sub tools/run helper.sh") = 700 ]]
+[[ $(stat -f %Lp "$bdest/scripts/sub tools/data.txt") = 600 ]]
+grep -qx '  allow_implicit_invocation: true' "$bdest/agents/openai.yaml"
+
+# Repeatable installation (strict no-op) + source and installed doctor (never executes scripts).
+steady=$(snapshot_state "$HOME" config)
+./install.sh --non-interactive > "$t/log"
+grep -q 'install changes: 0' "$t/log"
+assert_state "$steady" "$HOME" config
+printf 'c\n' | env AGENTKIT_FORCE_INTERACTIVE=1 ./install.sh > "$t/log" 2>&1
+grep -q 'No changes to apply.' "$t/log"
+assert_state "$steady" "$HOME" config
+assert_read_only ./scripts/doctor.sh > "$t/log"
+grep -q '^Summary: .*0 failures' "$t/log"
+assert_absent 'review drift' "$t/log"
+assert_read_only "$b/scripts/doctor.sh" > "$t/log"
+grep -q '^Summary: .*0 failures' "$t/log"
+assert_absent 'review drift' "$t/log"
+[[ ! -e $t/MUST_NOT_RUN ]]
+echo "PASS complete bundle install, ordering, spaces, binary bytes, modes, no-op and doctor"
+
+# Reject unsupported entries, metadata collisions, symlinks, special files, hard links, unsafe names, case collisions.
+reject_bundle_change() {
+    local expected=$1 snap status=0
+    snap=$(snapshot_state "$HOME" config)
+    ./install.sh --non-interactive --allow-prune > "$t/log" 2>&1 || status=$?
+    [[ $status = 1 ]]
+    grep -Fq "$expected" "$t/log"
+    assert_state "$snap" "$HOME" config
+}
+
+# Metadata collision (agents/ in source bundle)
+mkdir -p "$bdir/agents"
+printf 'policy:\n  allow_implicit_invocation: true\n' > "$bdir/agents/openai.yaml"
+reject_bundle_change 'Metadata collision'
+rm -rf "$bdir/agents"
+
+# Unsupported top-level file and wrong-cased top-level dir
+printf 'extra\n' > "$bdir/README.md"
+reject_bundle_change 'Unsupported bundle entry'
+rm "$bdir/README.md"
+mkdir "$bdir/ExtraDir"
+reject_bundle_change 'Unsupported bundle entry'
+rmdir "$bdir/ExtraDir"
+
+# Symlink (valid and broken) inside bundle
+ln -s "$t/expected-bin" "$bdir/assets/link.bin"
+reject_bundle_change 'Symlink in bundle'
+rm "$bdir/assets/link.bin"
+ln -s "$t/does-not-exist" "$bdir/references/broken.md"
+reject_bundle_change 'Symlink in bundle'
+rm "$bdir/references/broken.md"
+
+# Special file (FIFO) inside bundle
+mkfifo "$bdir/scripts/pipe.sh"
+reject_bundle_change 'Special file in bundle'
+rm "$bdir/scripts/pipe.sh"
+
+# Hard link inside bundle
+ln "$bdir/assets/my dir/icon file.bin" "$bdir/assets/hardlink.bin"
+reject_bundle_change 'Unreadable or hard-linked file'
+rm "$bdir/assets/hardlink.bin"
+
+# Unsafe path containing tab character
+printf 'bad\n' > "$bdir/references/bad	name.md"
+reject_bundle_change 'Unsafe path'
+rm "$bdir/references/bad	name.md"
+
+# Case collision against installed path (Guide.md -> guide.md)
+mv "$bdir/references/nested dir/Guide.md" "$t/guide-save"
+cp "$t/guide-save" "$bdir/references/nested dir/guide.md"
+reject_bundle_change 'Case collision'
+rm "$bdir/references/nested dir/guide.md"
+mv "$t/guide-save" "$bdir/references/nested dir/Guide.md"
+echo "PASS bundle validation rejects metadata collisions, unsupported entries, links, special files, unsafe paths and case collisions"
+
+# Add, update, mode change, and preserve unmanaged nested file.
+printf 'personal nested note\n' > "$bdest/references/nested dir/local-notes.md"
+printf 'new ref\n' > "$bdir/references/added.md"
+printf 'PNG\x00\x09\x08\x00\xfeUPDATED' > "$bdir/assets/my dir/icon file.bin"
+chmod 644 "$bdir/scripts/sub tools/run helper.sh"
+chmod 755 "$bdir/scripts/sub tools/data.txt"
+./install.sh --non-interactive > "$t/log"
+cmp "$bdir/references/added.md" "$bdest/references/added.md"
+cmp "$bdir/assets/my dir/icon file.bin" "$bdest/assets/my dir/icon file.bin"
+[[ $(stat -f %Lp "$bdest/scripts/sub tools/run helper.sh") = 600 ]]
+[[ $(stat -f %Lp "$bdest/scripts/sub tools/data.txt") = 700 ]]
+grep -Fxq 'personal nested note' "$bdest/references/nested dir/local-notes.md"
+
+# Destination conflict: new source file colliding with unmanaged nested file blocks cleanly.
+printf 'source clash\n' > "$bdir/references/nested dir/local-notes.md"
+reject_bundle_change 'Unowned file'
+grep -Fxq 'personal nested note' "$bdest/references/nested dir/local-notes.md"
+rm "$bdir/references/nested dir/local-notes.md"
+
+# Rename and removal of bundle resources require prune authorization + verify rollback!
+mv "$bdir/assets/my dir/icon file.bin" "$bdir/assets/my dir/icon v2.bin"
+rm "$bdir/references/added.md"
+assert_read_only ./install.sh --dry-run > "$t/log"
+grep -Fq 'Prune resource candidates:' "$t/log"
+grep -Fq 'skills/full-bundle/assets/my dir/icon file.bin' "$t/log"
+grep -Fq 'skills/full-bundle/references/added.md' "$t/log"
+# Non-interactive without --allow-prune fails closed.
+snap=$(snapshot_state "$HOME" config)
+bad ./install.sh --non-interactive
+grep -Fq 'Pruning not authorized' "$t/log"
+assert_state "$snap" "$HOME" config
+# Interactive prompt asks separately and declining cancels cleanly.
+printf 'c\nn\n' | env AGENTKIT_FORCE_INTERACTIVE=1 ./install.sh > "$t/log" 2>&1
+grep -Fq 'Prune these managed resources? [y/N]' "$t/log"
+grep -Fq 'Installation cancelled' "$t/log"
+assert_state "$snap" "$HOME" config
+# Rollback during bundle rename/prune restores old binary asset and added.md cleanly.
+before=$(snapshot_state --rollback "$HOME" config)
+inject_post_rename_stat_failure "$m"
+bad ./install.sh --non-interactive --allow-prune
+verify_publish_failure
+backup=$(sed -n 's/^.*Backup //p' "$t/log")
+assert_state "$before" --rollback --exclude-backup "$backup" "$HOME" config
+[[ -f $bdest/assets/my\ dir/icon\ file.bin && ! -e $bdest/assets/my\ dir/icon\ v2.bin && -f $bdest/references/added.md ]]
+# Apply rename/prune cleanly with --allow-prune.
+./install.sh --non-interactive --allow-prune > "$t/log"
+[[ ! -e $bdest/assets/my\ dir/icon\ file.bin && -f $bdest/assets/my\ dir/icon\ v2.bin && ! -e $bdest/references/added.md ]]
+cmp "$bdir/assets/my dir/icon v2.bin" "$bdest/assets/my dir/icon v2.bin"
+grep -Fxq 'personal nested note' "$bdest/references/nested dir/local-notes.md"
+echo "PASS bundle add, update, mode flip, rename/removal prune authorization, rollback and unmanaged file preservation"
+
+# Uninstall preserves unmanaged nested file; reinstall blocks until removed, then reuses safe empty nested dirs!
+./uninstall.sh > "$t/log"
+awk '/^DELETE .*\/full-bundle\/SKILL\.md$/ {doc=NR}
+     /^DELETE .*\/full-bundle\/assets\/my dir\/icon v2\.bin$/ {bin=NR}
+     /^DELETE .*\/full-bundle\/agents\/openai\.yaml$/ {pol=NR}
+     END {exit !(doc && bin>doc && pol>bin)}' "$t/log"
+[[ ! -e $bdest/SKILL.md && ! -e $bdest/assets/my\ dir/icon\ v2.bin && ! -e $bdest/agents/openai.yaml ]]
+grep -Fxq 'personal nested note' "$bdest/references/nested dir/local-notes.md"
+# Reinstall blocked while unmanaged nested file remains.
+bad ./install.sh --non-interactive
+grep -Fq 'Review existing skill directory' "$t/log"
+grep -Fxq 'personal nested note' "$bdest/references/nested dir/local-notes.md"
+# Remove unmanaged nested file, keeping empty nested directories; reinstall reuses them cleanly!
+rm "$bdest/references/nested dir/local-notes.md"
+[[ -d $bdest/references/nested\ dir && -d $bdest/assets/my\ dir && -d $bdest/scripts/sub\ tools ]]
+./install.sh --non-interactive > "$t/log"
+cmp "$bdir/assets/my dir/icon v2.bin" "$bdest/assets/my dir/icon v2.bin"
+cmp "$bdir/references/nested dir/Guide.md" "$bdest/references/nested dir/Guide.md"
+[[ ! -e $t/MUST_NOT_RUN ]]
+echo "PASS bundle uninstall ordering, unmanaged nested protection and safe empty directory reuse on reinstall"

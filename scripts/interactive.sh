@@ -336,9 +336,24 @@ confirm_install_plan() {
     if [[ ${branch_switched:-0} = 1 ]]; then
         confirm_yes "Switch installed branch from $installed_branch to $branch?" || return 1
     fi
-    if [[ -n ${prune_candidates:-} ]]; then
-        printf 'Installed skills absent from this checkout: %s\n' "$prune_candidates"
-        confirm_yes 'Prune these managed skills?' || return 1
+    if [[ -n ${prune_candidates:-} || ${prune_resource_count:-0} -gt 0 ]]; then
+        if [[ -n ${prune_candidates:-} ]]; then
+            printf 'Installed skills absent from this checkout: %s\n' "$prune_candidates"
+        fi
+        if (( ${prune_resource_count:-0} > 0 )); then
+            printf 'Previously managed bundle resources missing from checkout:\n'
+            local pr_idx
+            for ((pr_idx=0; pr_idx<prune_resource_count; pr_idx++)); do
+                printf '  %s\n' "${prune_resources[pr_idx]}"
+            done
+        fi
+        if [[ -n ${prune_candidates:-} && ${prune_resource_count:-0} -gt 0 ]]; then
+            confirm_yes 'Prune these managed skills and resources?' || return 1
+        elif [[ -n ${prune_candidates:-} ]]; then
+            confirm_yes 'Prune these managed skills?' || return 1
+        else
+            confirm_yes 'Prune these managed resources?' || return 1
+        fi
     fi
     confirm_yes 'Apply these changes?'
 }

@@ -409,6 +409,11 @@ run_stale_case 'Stale plan: skills directory changed' \
     "mkdir -p \"$PWD/skills/extra-skill\"" \
     "rmdir skills/extra-skill"
 
+# 3b. Stale nested skill bundle inventory
+run_stale_case 'Stale plan: skill bundle inventory changed' \
+    "mkdir -p \"$PWD/skills/agentkit-handoff/assets\" && printf 'bin\0' > \"$PWD/skills/agentkit-handoff/assets/new.bin\"" \
+    "rm -rf skills/agentkit-handoff/assets"
+
 # 4. Stale manifest
 cp "$manifest" "$t/manifest-save"
 run_stale_case 'Stale plan: manifest changed' \
