@@ -60,7 +60,7 @@ assert_absent '^(WRITE|CREATE|UPDATE|DELETE) ' "$t/log"
 echo "PASS fresh, spaces, repeat, dry runs, doctor"
 # Build a v2 fixture from before the handoff helper was managed.
 rm "$b/scripts/handoff.sh"
-tail -n +2 "$m" | awk 'BEGIN {FS=OFS="\t"} NR==1 {$1="v2"; NF=4} $1!="scripts/handoff.sh" {print}' > "$t/payload"
+tail -n +2 "$m" | awk 'BEGIN {FS=OFS="\t"} NR==1 {$1="v2"; NF=4; print; next} $1!="scripts/handoff.sh" {NF=6; print}' > "$t/payload"
 write_manifest "$t/payload" "$m"
 cp "$m" "$t/v2"
 dest=$HOME/.agents/skills
@@ -86,7 +86,7 @@ if grep -q "^$FAIL_HASH" "$TMPDIR/hash-input"; then exit 1; fi
 exec /usr/bin/shasum "$@" < "$TMPDIR/hash-input"
 MOCK
 chmod +x "$t/bin/shasum"
-for stage in policy: v3; do
+for stage in policy: v4; do
     bad env FAIL_HASH="$stage" ./install.sh --non-interactive
     grep -q 'Cannot hash' "$t/log"
 done
@@ -103,7 +103,7 @@ fail_manifest_write "$m"
 cmp "$m" "$t/v2"
 [[ ! -e $dest/alpha/SKILL.md && ! -e $dest/beta/agents/openai.yaml ]]
 i
-grep -q '^v3' "$m"
+grep -q '^v4' "$m"
 printf 'policy:\n  allow_implicit_invocation: false\n' > "$t/expected-policy"
 cmp "$t/expected-policy" "$dest/alpha/agents/openai.yaml"
 cmp skills/alpha/SKILL.md "$dest/alpha/SKILL.md"
@@ -112,16 +112,25 @@ i
 assert_state "$steady" "$HOME" config
 grep -q 'install changes: 0' "$t/log"
 assert_read_only "$b/scripts/doctor.sh" > "$t/log"
-cp "$m" "$t/v3"
+cp "$m" "$t/v4"
 for mutation in '$d' 's|^skills/beta/agents/|skills/gamma/agents/|' '2s/2$/1/'; do
-    sed "1d;$mutation" "$t/v3" > "$t/payload"
+    sed "1d;$mutation" "$t/v4" > "$t/payload"
     write_manifest "$t/payload" "$m"
     bad ./uninstall.sh
     grep -q 'corrupt manifest' "$t/log"
     [[ -f $dest/beta/SKILL.md ]]
 done
-cp "$t/v3" "$m"
-echo "PASS skill upgrade, rollback, repeat and installed doctor"
+cp "$t/v4" "$m"
+# Also test historical v3 -> v4 transactional upgrade and rollback on failure.
+tail -n +2 "$t/v4" | awk 'BEGIN {FS=OFS="\t"} NR==1 {$1="v3"; print; next} {NF=6; print}' > "$t/v3-payload"
+write_manifest "$t/v3-payload" "$m"
+cp "$m" "$t/v3"
+fail_manifest_write "$m"
+cmp "$m" "$t/v3"
+i
+grep -q '^v4' "$m"
+cp "$m" "$t/v4"
+echo "PASS skill upgrade (v2/v3 -> v4), rollback, repeat and installed doctor"
 runtime=$(snapshot_state "$HOME")
 for invalid in '../escape' '$(touch BAD)' 'alpha alpha' $'alpha\nalpha' 'a--b' 'Alpha' missing; do
     echo "$invalid" > "$reg"
@@ -190,7 +199,7 @@ awk '/^DELETE .*\/beta\/agents\/openai.yaml$/ {policy=NR}
      END {exit !(doc && policy>doc)}' "$t/log"
 grep -q "^UPDATE $dest/alpha/SKILL.md" "$t/log"
 fail_manifest_write "$dest/alpha/SKILL.md" "$dest/beta/SKILL.md" "$dest/beta/agents/openai.yaml" "$m"
-cmp "$m" "$t/v3"
+cmp "$m" "$t/v4"
 cmp "$dest/beta/SKILL.md" skills/beta/SKILL.md
 cmp "$dest/beta/agents/openai.yaml" "$t/expected-policy"
 # Also inject post-rename stat failure on manifest and post-delete failure on beta doc.

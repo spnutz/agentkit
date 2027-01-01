@@ -47,7 +47,7 @@ The installer concatenates the five shared files in table order and appends the 
 
 - Codex uses `$CODEX_HOME/AGENTS.md` (default `~/.codex/AGENTS.md`). Keep CODEX_HOME consistent for updates and removal. A nonempty global AGENTS.override.md takes priority. Codex checks override, normal and configured fallback names from the Git root down to the launch directory. More specific instructions take priority. The default project budget is 32 KiB. See [Codex discovery](https://developers.openai.com/codex/guides/agents-md/).
 - Antigravity uses `~/.gemini/AGENTS.md`. Review other GEMINI.md, config and plugin rules for conflicts. Project rules include AGENTS.md, GEMINI.md and .agents/rules along the path to the Git root. Launch in the relevant directory. Avoid relying on identical conflict resolution across tools. Keep each rule below 24,000 bytes. See [Google rules](https://antigravity.google/docs/rules/).
-- Shared files and three scripts (`scripts/common.sh`, `scripts/doctor.sh` and `scripts/handoff.sh`) are copied under `~/.agentkit/` with relative paths preserved (`scripts/interactive.sh` remains checkout-only). The v3 manifest starts with a SHA-256 digest of the entire remaining TSV payload. The payload includes the branch, revision, UTC time, paths, snapshot and block hashes, original prefix hashes, creation flags and separator types. Validation requires every snapshot and at least one agent record. Hashes detect drift and do not authenticate a malicious local change.
+- Shared files and three scripts (`scripts/common.sh`, `scripts/doctor.sh` and `scripts/handoff.sh`) are copied under `~/.agentkit/` with relative paths preserved (`scripts/interactive.sh` remains checkout-only). The v4 manifest starts with a SHA-256 digest of the entire remaining TSV payload. The payload includes the branch, revision, UTC time, skill count, deterministic per-file records with validated paths, SHA-256 digests, creation flags, separator types, original prefix hashes, and expected modes (`0600` for private regular snapshots, `0700` for private executables, `-` for user-owned global instructions). Validation requires every core snapshot, complete skill pairs, and at least one agent record. Hashes detect drift and do not authenticate a malicious local change.
 
 ## Operate
 
@@ -97,6 +97,7 @@ Keep the checkout for removal. Uninstall preserves additions outside the managed
 - Use UTF-8 text and keep each marker on a separate line. Original LF, CRLF, empty files and missing final newlines round-trip without edits. If you add text after the block or modify the preceding text, removal keeps the separating line break to avoid joining user lines.
 - Installation refuses changed destinations with unexpected ownership, special permissions, flags, ACLs or extended attributes other than system-managed com.apple.provenance. Review attributes with `ls -ldeO@ PATH`. Preserve the original separately and investigate the constraint before retrying. Do not strip metadata blindly.
 - A legacy v1 manifest has no whole-file integrity check. Stop and review it against a known-good backup with the matching older checkout before upgrading. There is no automatic v1 migration. Never delete the manifest just to bypass validation.
+- Verified v2 and v3 installations upgrade transactionally to v4 on install, and failed migrations restore the previous manifest and files with their original permissions. Older v2/v3 installers cannot read v4 manifests; keep the updated installer scripts on each machine branch before upgrading. Restore matching backups with `cp -p` to preserve modes and binary bytes.
 - Rollback checks content and file identity, stages originals beside their destinations and leaves conflicting files for manual review. If interrupted, compare any sibling .rollback directories with the indexed backups. Do not edit destinations during installation. Shell checks and filesystem operations are separate and cannot exclude every concurrent change. Use a trusted checkout and private directories.
 
 ## Verification and roadmap
@@ -164,11 +165,7 @@ AgentKit writes the policy before publishing the skill and removes it last.
 If neither CLI is available, install checks any existing managed files and
 skips changes. Run install again with a CLI available to apply registry changes.
 
-A validated v2 installation upgrades on install. The v3 header adds the
-skill count and requires both records for each skill. Older installers cannot
-read v3. Use the updated scripts on each machine branch. Source doctor checks
-registry drift. Installed doctor checks recorded files without a checkout.
-Neither proves CLI loading.
+A validated v2 or v3 installation upgrades transactionally to v4 on install. The v4 schema tracks deterministic per-file records, expected modes (`0600`/`0700`/`-`), and validated paths. Older v2/v3 installers cannot read v4. Use the updated scripts on each machine branch. Source doctor checks registry and provenance drift. Installed doctor checks recorded digests and modes without a checkout. Neither proves CLI loading.
 
 To deselect an available skill, clear it in the menu or remove its registry
 line and run `./install.sh --non-interactive`. AgentKit backs up and deletes

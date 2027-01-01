@@ -158,11 +158,13 @@ print_skill_menu() {
     else
         local header=${previous%%$'\n'*}
         local ver=${header%%$'\t'*}
+        local count_installed=0
+        for name in $installed_skills; do count_installed=$((count_installed+1)); done
         if [[ $ver = v2 ]]; then
-            manifest_summary="v2 (upgrade to v3)"
+            manifest_summary="v2 (upgrade to v4)"
+        elif [[ $ver = v3 ]]; then
+            manifest_summary="v3 ($count_installed installed skills; upgrade to v4)"
         else
-            local count_installed=0
-            for name in $installed_skills; do count_installed=$((count_installed+1)); done
             manifest_summary="$ver ($count_installed installed skills)"
         fi
     fi

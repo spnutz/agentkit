@@ -307,17 +307,17 @@ grep -Fq '# intervening manual edit' "$reg"
 rm -f "$t/menu-in"
 echo "PASS interactive stale registry edit rejected without clobbering intervening edit"
 
-# 13. Upgrade from Manifest v2 via Interactive Mode
+# 13. Upgrade from Manifest v2 and v3 via Interactive Mode
 ./uninstall.sh > "$t/log"
 printf '# One skill directory name per line. No skills enabled by default.\n' > "$reg"
 ./install.sh --non-interactive > "$t/log"
-# Convert installed v3 (0 skills) to legacy v2 manifest (without scripts/handoff.sh)
+# Convert installed v4 (0 skills) to legacy v2 manifest (without scripts/handoff.sh)
 rm "$b/scripts/handoff.sh"
-tail -n +2 "$m" | awk 'BEGIN {FS=OFS="\t"} NR==1 {$1="v2"; NF=4} $1!="scripts/handoff.sh" {print}' > "$t/payload"
+tail -n +2 "$m" | awk 'BEGIN {FS=OFS="\t"} NR==1 {$1="v2"; NF=4; print; next} $1!="scripts/handoff.sh" {NF=6; print}' > "$t/payload"
 write_manifest "$t/payload" "$m"
 run_interactive $'1 2\nc\ny\n'
-grep -q 'Installed manifest: v2 (upgrade to v3)' "$t/log"
-grep -q '^v3' "$m"
+grep -q 'Installed manifest: v2 (upgrade to v4)' "$t/log"
+grep -q '^v4' "$m"
 [[ -x $b/scripts/handoff.sh ]]
 cmp "$r/skills/agentkit-handoff/SKILL.md" "$dest/agentkit-handoff/SKILL.md"
 cmp "$r/skills/agentkit-resume/SKILL.md" "$dest/agentkit-resume/SKILL.md"
@@ -328,7 +328,26 @@ assert_read_only ./scripts/doctor.sh > "$t/log"
 grep -q '^Summary: .*0 failures' "$t/log"
 assert_absent 'review drift' "$t/log"
 grep -q 'Registry validated (2 skills)' "$t/log"
-echo "PASS interactive upgrade from manifest v2 to v3"
+echo "PASS interactive upgrade from manifest v2 to v4"
+
+# Also verify interactive upgrade reporting from historical v3 to v4 (and rollback on failure).
+tail -n +2 "$m" | awk 'BEGIN {FS=OFS="\t"} NR==1 {$1="v3"; print; next} {NF=6; print}' > "$t/v3-payload"
+write_manifest "$t/v3-payload" "$m"
+cp "$m" "$t/v3-before"
+before=$(snapshot_state --rollback "$HOME" "$r/config")
+inject_post_rename_stat_failure "$m"
+status=0
+run_interactive $'c\ny\n' || status=$?
+[[ $status != 0 ]]
+verify_publish_failure
+cmp "$t/v3-before" "$m"
+backup=$(sed -n 's/^.*Backup //p' "$t/log")
+verify_backup "$backup" "$m"
+assert_state "$before" --rollback --exclude-backup "$backup" "$HOME" "$r/config"
+run_interactive $'c\ny\n'
+grep -q 'Installed manifest: v3 (2 installed skills; upgrade to v4)' "$t/log"
+grep -q '^v4' "$m"
+echo "PASS interactive upgrade and rollback from manifest v3 to v4"
 
 # PR 5: Deterministic canonical order, historical order normalization,
 # zero subsequent writes across modes, and registry comments/blank lines/CRLF/order preservation.

@@ -33,7 +33,8 @@ read_text() {
 }
 safe() {
     local p=$1
-    [[ $p = /* && $p != *$'\t'* && $p != *$'\n'* && $p != */../* && $p != */./* && $p != *//* ]] || return 1
+    [[ $p = /* && $p != */ && $p != *$'\t'* && $p != *$'\n'* && $p != *$'\r'* &&
+        $p != */../* && $p != */./* && $p != */.. && $p != */. && $p != *//* ]] || return 1
     while [[ $p != / ]]; do
         if [[ -L $p ]]; then
             if [[ -e $p ]]; then warn "Unexpected link $p"; else warn "Broken link $p"; fi
@@ -42,6 +43,17 @@ safe() {
         if [[ $p != "$1" && -e $p && ! -d $p ]]; then return 1; fi
         p=${p%/*}; p=${p:-/}
     done
+}
+inspect_file() {
+    present=0; f_digest=; f_mode=; f_id=
+    safe "$1" || return 1
+    if [[ -e $1 ]]; then
+        [[ -f $1 && -r $1 && $(stat -f %l "$1") = 1 ]] || return 1
+        f_digest=$(file_hash "$1") || return 1
+        f_mode=$(stat -f %Lp "$1") || return 1
+        f_id=$(identity "$1") || return 1
+        present=1
+    fi
 }
 load() {
     value=; present=0
@@ -73,8 +85,8 @@ is_executable_snapshot() {
     [[ $1 = "$base/scripts/doctor.sh" || $1 = "$base/$handoff_helper" ]]
 }
 record_plan_source() {
-    local p=$1 content=$2 h id
-    h=$(hash "$content") || { fail "Cannot hash $p"; return 1; }
+    local p=$1 h id
+    h=$(file_hash "$p") || { fail "Cannot hash $p"; return 1; }
     id=$(identity "$p") || { fail "Cannot inspect $p"; return 1; }
     plan_src_paths[plan_src_count]=$p
     plan_src_hashes[plan_src_count]=$h
@@ -115,19 +127,38 @@ read_git_provenance() {
     return 0
 }
 queue() {
-    local path=$1 action=$2 data=$3 parent uh uid mode_mismatch=0
-    if [[ $action = WRITE && $present = 1 ]] && is_executable_snapshot "$path" && [[ $(stat -f %Lp "$path") != 700 ]]; then
-        mode_mismatch=1
+    local path=$1 action=$2 data=$3 expected_mode=${4:--} src_file=${5-}
+    local parent cur_digest= cur_mode= target_digest= mode_mismatch=0 bytes_match=0
+    if [[ $present = 1 ]]; then
+        cur_digest=$(file_hash "$path") || { fail "Cannot hash $path"; return; }
+        cur_mode=$(stat -f %Lp "$path") || { fail "Cannot inspect $path"; return; }
     fi
-    if [[ $action = WRITE && $present = 1 && $value = "$data" && $mode_mismatch = 0 ]]; then
+    if [[ $action = WRITE ]]; then
+        if [[ -n $src_file ]]; then
+            target_digest=$(file_hash "$src_file") || { fail "Cannot hash $src_file"; return; }
+        else
+            target_digest=$(hash "$data") || { fail "Cannot hash $path"; return; }
+        fi
+        if [[ $present = 1 && $expected_mode != - && $cur_mode != "$expected_mode" ]]; then
+            mode_mismatch=1
+        fi
+        if [[ $present = 1 && $cur_digest = "$target_digest" ]]; then
+            if [[ -n $src_file ]]; then
+                cmp -s "$src_file" "$path" && bytes_match=1 || bytes_match=0
+            elif [[ $value = "$data" ]]; then
+                bytes_match=1
+            fi
+        fi
+    fi
+    if [[ $action = WRITE && $present = 1 && $bytes_match = 1 && $mode_mismatch = 0 ]]; then
         if [[ $op = doctor ]]; then pass "Current $path"
         else
             echo "UNCHANGED $path"
             if [[ $op = install ]]; then
-                uh=$(hash "$value") || { fail "Cannot hash $path"; return; }
+                local uid
                 uid=$(identity "$path") || { fail "Cannot inspect $path"; return; }
                 unchanged_paths[unchanged_count]=$path
-                unchanged_hashes[unchanged_count]=$uh
+                unchanged_hashes[unchanged_count]=$cur_digest
                 unchanged_identities[unchanged_count]=$uid
                 unchanged_count=$((unchanged_count+1))
             fi
@@ -138,32 +169,58 @@ queue() {
     while [[ ! -e $parent ]]; do parent=$(dirname "$parent"); done
     [[ -w $parent && -x $parent && ( $present = 0 || -w $path ) ]] || fail "Check write permissions for $path"
     identities[n]=
+    old_digests[n]=
     if [[ $present = 1 ]]; then
         metadata_ok "$path" || fail "Review owner, flags, ACL or extended attributes before changing $path"
         identities[n]=$(identity "$path")
+        old_digests[n]=$cur_digest
     fi
     if [[ $op = doctor ]]; then
-        if [[ $mode_mismatch = 1 && $value = "$data" ]]; then
-            warn "Missing execute permission or wrong mode on $path (expected 700)"
+        if [[ $mode_mismatch = 1 && $bytes_match = 1 ]]; then
+            warn "Missing execute permission or wrong mode on $path (expected $expected_mode)"
         else
             warn "Missing or outdated $path"
         fi
     elif [[ $action = DELETE ]]; then echo "DELETE $path"
     elif [[ $present = 1 ]]; then echo "UPDATE $path"
     else echo "CREATE $path"; fi
-    paths[n]=$path; old[n]=$value; existed[n]=$present; new[n]=$data; actions[n]=$action
+    paths[n]=$path; existed[n]=$present; new[n]=$data; src_files[n]=$src_file
+    new_digests[n]=$target_digest; target_modes[n]=$expected_mode; actions[n]=$action
     n=$((n+1))
 }
 record() {
-    manifest+="$key"$'\t'"$path"$'\t'"$1"$'\t'"$created"$'\t'"$sep"$'\t'"$prefix_hash"$'\n'
+    local rec_digest=$1 rec_mode=${2:--}
+    manifest+="$key"$'\t'"$path"$'\t'"$rec_digest"$'\t'"$created"$'\t'"$sep"$'\t'"$prefix_hash"$'\t'"$rec_mode"$'\n'
+}
+default_mode_for_key() {
+    case $1 in
+        codex|agy) printf '-' ;;
+        scripts/doctor.sh|"$handoff_helper") printf '700' ;;
+        *) printf '600' ;;
+    esac
 }
 plan_file() {
-    local key=$1 path=$2 enabled=$3 data=${4-} line stored digest created=0 sep=0 prefix_hash=- before= after= block part
-    line=$(printf %s "$previous" | awk -F '\t' -v k="$key" '$1==k')
+    local key=$1 path=$2 enabled=$3 data=${4-} desired_mode=${5-} src_file=${6-}
+    local line stored digest created=0 sep=0 prefix_hash=- rec_mode= before= after= block part
+    if [[ -z $desired_mode ]]; then
+        desired_mode=$(default_mode_for_key "$key")
+    fi
+    line=$(printf %s "$previous" | awk -F '\t' -v k="$key" 'NR>1 && $1==k {print; exit}')
     if [[ -n $line ]]; then
         seen=$((seen+1))
-        IFS=$'\t' read -r _ stored digest created sep prefix_hash <<< "$line"
-        [[ $stored = "$path" && $digest =~ ^[a-f0-9]{64}$ && $created =~ ^[01]$ && $sep =~ ^[012]$ ]] || { fail "Check manifest or HOME for $key"; return; }
+        if [[ $installed_ver = v4 ]]; then
+            IFS=$'\t' read -r _ stored digest created sep prefix_hash rec_mode <<< "$line"
+        else
+            IFS=$'\t' read -r _ stored digest created sep prefix_hash <<< "$line"
+            rec_mode=$(default_mode_for_key "$key")
+        fi
+        [[ $stored = "$path" && $digest =~ ^[a-f0-9]{64}$ && $created =~ ^[01]$ && $sep =~ ^[012]$ ]] ||
+            { fail "Check manifest or HOME for $key"; return; }
+        if [[ $key = codex || $key = agy ]]; then
+            [[ $rec_mode = - ]] || { fail "Invalid mode for $key"; return; }
+        else
+            [[ $rec_mode = 600 || $rec_mode = 700 ]] || { fail "Invalid mode for $key"; return; }
+        fi
     elif [[ $enabled = 0 ]]; then echo "SKIP $key"; return
     elif [[ $op = uninstall ]]; then
         if [[ $key = codex || $key = agy ]]; then
@@ -176,18 +233,21 @@ plan_file() {
     elif [[ -n $line && ( $created != 1 || $sep != 0 || $prefix_hash != - ) ]]; then
         fail "Restore snapshot ownership for $key"; return
     fi
-    load "$path" || { fail "Inspect unsafe or unreadable destination $path"; return; }
-    if [[ -n $line && $present = 0 ]]; then fail "Restore missing managed file $path"; return; fi
     if [[ $key = shared/* || $key = scripts/* || $key = skills/* ]]; then
+        inspect_file "$path" || { fail "Inspect unsafe or unreadable destination $path"; return; }
+        if [[ -n $line && $present = 0 ]]; then fail "Restore missing managed file $path"; return; fi
         if [[ -n $line ]]; then
-            [[ $(hash "$value") = "$digest" ]] || { fail "Review modified snapshot $path"; return; }
+            [[ $f_digest = "$digest" ]] || { fail "Review modified snapshot $path"; return; }
         elif [[ $present = 1 ]]; then fail "Unowned file $path"; return
         fi
-        if [[ $op = uninstall || $enabled = 0 ]]; then queue "$path" DELETE ""; return; fi
+        if [[ $op = uninstall || $enabled = 0 ]]; then
+            queue "$path" DELETE "" "$rec_mode" ""
+            return
+        fi
         if [[ $source_ok = 0 ]]; then
             if [[ $op = doctor && $present = 1 ]]; then
-                if is_executable_snapshot "$path" && [[ $(stat -f %Lp "$path") != 700 ]]; then
-                    warn "Missing execute permission or wrong mode on $path (expected 700)"
+                if [[ $rec_mode != - && $f_mode != "$rec_mode" ]]; then
+                    warn "Missing execute permission or wrong mode on $path (expected $rec_mode)"
                     doctor_drift=1
                 else
                     pass "Current $path"
@@ -195,60 +255,75 @@ plan_file() {
             fi
             return
         fi
-        created=1
-    else
-        before=$value
-        if [[ -n $line ]]; then
-            before=${value%%"$start"*}; after=${value#*"$end"}
-            block=${value#*"$start"}; block="$start${block%%"$end"*}$end"
-            if [[ ( -n $before && $before != *$'\n' ) ||
-                  ( -n $after && $after != $'\n'* && $after != $'\r\n'* ) ||
-                  $value != "$before$block$after" || $before$after = *agentkit:* || $(hash "$block") != "$digest" ]]; then
-                fail "Review markers or modified block in $path"; return
-            fi
-            pass "Managed block $key"
-        elif [[ $value = *agentkit:* ]]; then fail "Unowned markers in $path"; return
-        fi
-        if [[ $op = uninstall ]]; then
-            # Remove only our suffix. Retain the separator between two user regions.
-            if [[ $after = $'\r\n'* ]]; then after=${after#$'\r\n'}
-            else after=${after#$'\n'}; fi
-            if [[ -z $after && $(hash "$before") = "$prefix_hash" ]]; then
-                case $sep in
-                    1) before=${before%$'\n'} ;;
-                    2) before=${before%$'\r\n'} ;;
-                esac
-            fi
-            if [[ $created = 1 && -z $before$after ]]; then queue "$path" DELETE ""
-            else queue "$path" WRITE "$before$after"; fi
-            return
-        fi
-        if [[ $enabled = 0 || $source_ok = 0 ]]; then
-            echo "SKIP $key"
-            if [[ -n $line ]]; then record "$digest"; fi
-            return
-        fi
-        if [[ -z $line ]]; then
-            created=$((1-present)); after=$'\n'
-            if [[ -n $before && $before != *$'\n' ]]; then
-                if [[ $before = *$'\r\n'* ]]; then before+=$'\r\n'; sep=2
-                else before+=$'\n'; sep=1; fi
+        created=1; sep=0; prefix_hash=-
+        if [[ -n $src_file ]]; then
+            digest=$(file_hash "$src_file") || { fail "Cannot hash $key"; return; }
+        else
+            digest=$(hash "$data") || { fail "Cannot hash $key"; return; }
+            # When comparing inline text snapshots, load text only if non-binary.
+            value=
+            if [[ $present = 1 ]]; then
+                if value=$(read_text "$path" 2>/dev/null); then value=${value%.}; else value=; fi
             fi
         fi
-        if [[ -z $line ]]; then prefix_hash=$(hash "$before"); fi
-        if [[ $key = codex ]]; then part=$codex_part; else part=$agy_part; fi
-        data="$start"$'\n'"$shared$part"$'\n'"$end"
-        [[ $shared$part != *agentkit:* ]] || { fail "Remove reserved markers from source"; return; }
-        if (( ${#data} > 4096 )); then warn "Long instructions for $key"; fi
-        if (( ${#before}+${#data}+${#after} > 24000 )); then warn "Review instruction size for $key"; fi
+        record "$digest" "$desired_mode"
+        queue "$path" WRITE "$data" "$desired_mode" "$src_file"
+        return
     fi
+    load "$path" || { fail "Inspect unsafe or unreadable destination $path"; return; }
+    if [[ -n $line && $present = 0 ]]; then fail "Restore missing managed file $path"; return; fi
+    before=$value
+    if [[ -n $line ]]; then
+        before=${value%%"$start"*}; after=${value#*"$end"}
+        block=${value#*"$start"}; block="$start${block%%"$end"*}$end"
+        if [[ ( -n $before && $before != *$'\n' ) ||
+              ( -n $after && $after != $'\n'* && $after != $'\r\n'* ) ||
+              $value != "$before$block$after" || $before$after = *agentkit:* || $(hash "$block") != "$digest" ]]; then
+            fail "Review markers or modified block in $path"; return
+        fi
+        pass "Managed block $key"
+    elif [[ $value = *agentkit:* ]]; then fail "Unowned markers in $path"; return
+    fi
+    if [[ $op = uninstall ]]; then
+        # Remove only our suffix. Retain the separator between two user regions.
+        if [[ $after = $'\r\n'* ]]; then after=${after#$'\r\n'}
+        else after=${after#$'\n'}; fi
+        if [[ -z $after && $(hash "$before") = "$prefix_hash" ]]; then
+            case $sep in
+                1) before=${before%$'\n'} ;;
+                2) before=${before%$'\r\n'} ;;
+            esac
+        fi
+        if [[ $created = 1 && -z $before$after ]]; then queue "$path" DELETE "" "-" ""
+        else queue "$path" WRITE "$before$after" "-" ""; fi
+        return
+    fi
+    if [[ $enabled = 0 || $source_ok = 0 ]]; then
+        echo "SKIP $key"
+        if [[ -n $line ]]; then record "$digest" "-"; fi
+        return
+    fi
+    if [[ -z $line ]]; then
+        created=$((1-present)); after=$'\n'
+        if [[ -n $before && $before != *$'\n' ]]; then
+            if [[ $before = *$'\r\n'* ]]; then before+=$'\r\n'; sep=2
+            else before+=$'\n'; sep=1; fi
+        fi
+    fi
+    if [[ -z $line ]]; then prefix_hash=$(hash "$before"); fi
+    if [[ $key = codex ]]; then part=$codex_part; else part=$agy_part; fi
+    data="$start"$'\n'"$shared$part"$'\n'"$end"
+    [[ $shared$part != *agentkit:* ]] || { fail "Remove reserved markers from source"; return; }
+    if (( ${#data} > 4096 )); then warn "Long instructions for $key"; fi
+    if (( ${#before}+${#data}+${#after} > 24000 )); then warn "Review instruction size for $key"; fi
     digest=$(hash "$data") || { fail "Cannot hash $key"; return; }
-    record "$digest"
-    queue "$path" WRITE "$before$data$after"
+    record "$digest" "-"
+    queue "$path" WRITE "$before$data$after" "-" ""
 }
 unchanged() {
-    load "$p" && [[ $present = "${existed[i]}" && $value = "${old[i]}" ]] &&
-        [[ $present = 0 || $(identity "$p") = "${identities[i]}" ]]
+    inspect_file "$p" || return 1
+    [[ $present = "${existed[i]}" ]] &&
+        [[ $present = 0 || ( $f_id = "${identities[i]}" && $f_digest = "${old_digests[i]}" ) ]]
 }
 rollback_warn() {
     local p=$1
@@ -263,7 +338,9 @@ rollback_restore_staged() {
     stage=$(mktemp -d "$p.rollback.XXXXXX") || return 1
     if [[ ${existed[i]} = 1 ]]; then
         if ! cp -p "$backup/$i" "$stage/original" ||
-            [[ $(read_text "$stage/original") != "${old[i]}." ]]; then
+            ! cmp -s "$backup/$i" "$stage/original" ||
+            [[ $(file_hash "$stage/original") != "${old_digests[i]}" ||
+               $(stat -f %Lp "$stage/original") != "$(stat -f %Lp "$backup/$i")" ]]; then
             rm -f "$stage/original"
             rmdir "$stage" 2>/dev/null || :
             return 1
@@ -283,9 +360,9 @@ rollback_restore_staged() {
                 return 1
             }
         fi
-        if ! load "$stage/output" || [[ $value != "${new[i]}" ||
+        if ! inspect_file "$stage/output" || [[ $present != 1 || $f_digest != "${new_digests[i]}" ||
             $(stat -f '%d:%i:%Fm' "$stage/output") != "$expected_staged" ]] ||
-            [[ -n $expected_digest && $(file_hash "$stage/output") != "$expected_digest" ]]; then
+            [[ -n $expected_digest && $f_digest != "$expected_digest" ]]; then
             mv -n "$stage/output" "$p"
             warn "Inspect $stage and $p"
             return 1
@@ -300,22 +377,22 @@ rollback_restore_staged() {
 # beside its destination and publish without clobbering a concurrent writer.
 rollback_one() {
     local i=$1 p=${paths[$1]}
-    load "$p" || return 1
+    inspect_file "$p" || return 1
     if [[ ${actions[i]} = DELETE ]]; then
         [[ $present = 0 ]] || return 1
         rollback_restore_staged "$i" "$p" "" "" ""
     else
-        [[ $present = 1 && $value = "${new[i]}" && $(identity "$p") = "${written[i]}" ]] || return 1
-        rollback_restore_staged "$i" "$p" "${written[i]%:*:*:*}" "" "${written[i]}"
+        [[ $present = 1 && $f_digest = "${new_digests[i]}" && $f_id = "${written[i]}" ]] || return 1
+        rollback_restore_staged "$i" "$p" "${written[i]%:*:*:*}" "${new_digests[i]}" "${written[i]}"
     fi
 }
 # Revert an in-flight rename or deletion only if its staged identity and digest
 # prove it is our published file, or confirm the destination remained untouched.
 rollback_pending() {
     local i=$1 p=${paths[$1]}
-    load "$p" || return 1
+    inspect_file "$p" || return 1
     if [[ ${actions[i]} = DELETE ]]; then
-        if [[ $present = 1 && $value = "${old[i]}" && $(identity "$p") = "${identities[i]}" ]]; then
+        if [[ $present = 1 && $f_digest = "${old_digests[i]}" && $f_id = "${identities[i]}" ]]; then
             return 0
         fi
         [[ $present = 0 ]] || return 1
@@ -324,13 +401,13 @@ rollback_pending() {
         if [[ ${existed[i]} = 0 && $present = 0 ]]; then
             return 0
         fi
-        if [[ ${existed[i]} = 1 && $present = 1 && $value = "${old[i]}" && $(identity "$p") = "${identities[i]}" ]]; then
+        if [[ ${existed[i]} = 1 && $present = 1 && $f_digest = "${old_digests[i]}" && $f_id = "${identities[i]}" ]]; then
             return 0
         fi
         [[ $present = 1 && -n $pending_staged && -n $pending_digest &&
-            $value = "${new[i]}" &&
-            $(stat -f '%d:%i:%Fm' "$p") = "$pending_staged" &&
-            $(file_hash "$p") = "$pending_digest" ]] || return 1
+            $f_digest = "${new_digests[i]}" &&
+            $f_digest = "$pending_digest" &&
+            $(stat -f '%d:%i:%Fm' "$p") = "$pending_staged" ]] || return 1
         rollback_restore_staged "$i" "$p" "$pending_staged" "$pending_digest" ""
     fi
 }
@@ -388,8 +465,8 @@ revalidate_plan_inputs() {
         done
         for ((idx=0; idx<plan_src_count; idx++)); do
             p=${plan_src_paths[idx]}
-            if ! load "$p" || [[ $present != 1 || $(identity "$p") != "${plan_src_identities[idx]}" ||
-                $(hash "$value") != "${plan_src_hashes[idx]}" ]]; then
+            if ! inspect_file "$p" || [[ $present != 1 || $f_id != "${plan_src_identities[idx]}" ||
+                $f_digest != "${plan_src_hashes[idx]}" ]]; then
                 fail "Stale plan: source changed $p"
                 return 1
             fi
@@ -407,8 +484,8 @@ revalidate_plan_inputs() {
     done
     for ((idx=0; idx<unchanged_count; idx++)); do
         p=${unchanged_paths[idx]}
-        if ! load "$p" || [[ $present != 1 || $(identity "$p") != "${unchanged_identities[idx]}" ||
-            $(hash "$value") != "${unchanged_hashes[idx]}" ]]; then
+        if ! inspect_file "$p" || [[ $present != 1 || $f_id != "${unchanged_identities[idx]}" ||
+            $f_digest != "${unchanged_hashes[idx]}" ]]; then
             fail "Stale plan: destination changed $p"
             return 1
         fi
@@ -433,7 +510,8 @@ apply_changes() {
                 echo "Backup $backup"
             fi
             cp -p "$p" "$backup/$i"
-            [[ $(read_text "$backup/$i") = "${old[i]}." && $(stat -f %Lp "$backup/$i") = "$(stat -f %Lp "$p")" ]] ||
+            cmp -s "$p" "$backup/$i" &&
+                [[ $(file_hash "$backup/$i") = "${old_digests[i]}" && $(stat -f %Lp "$backup/$i") = "$(stat -f %Lp "$p")" ]] ||
                 { fail "Check backup $backup/$i"; exit 1; }
             printf '%s\t%s\n' "$i" "$p" >> "$backup/index.tsv"
         fi
@@ -447,10 +525,18 @@ apply_changes() {
                 cp -p "$backup/$i" "$tmp"
                 [[ $(stat -f %g "$tmp") = "$(stat -f %g "$p")" ]] || { fail "Cannot preserve group for $p"; exit 1; }
             fi
-            printf %s "${new[i]}" > "$tmp"
-            mode=600
-            if is_executable_snapshot "$p"; then mode=700
-            elif [[ ${existed[i]} = 1 ]]; then mode=$(stat -f %Lp "$p"); fi
+            if [[ -n ${src_files[i]} ]]; then
+                cat "${src_files[i]}" > "$tmp"
+            else
+                printf %s "${new[i]}" > "$tmp"
+            fi
+            if [[ ${target_modes[i]} != - ]]; then
+                mode=${target_modes[i]}
+            elif [[ ${existed[i]} = 1 ]]; then
+                mode=$(stat -f %Lp "$p")
+            else
+                mode=600
+            fi
             chmod "$mode" "$tmp"
         fi
         unchanged || { fail "Destination changed $p"; exit 1; }
@@ -460,11 +546,14 @@ apply_changes() {
             [[ ! -e $p && ! -L $p ]] || { fail "File recreated. Review $p and $backup"; exit 1; }
             done_count=$((i+1))
             pending_i=-1
-            load "$p" && [[ $present = 0 ]] || { fail "Check $p and $backup"; exit 1; }
+            inspect_file "$p" && [[ $present = 0 ]] || { fail "Check $p and $backup"; exit 1; }
         else
             staged=$(stat -f '%d:%i:%Fm' "$tmp")
             staged_digest=$(file_hash "$tmp")
-            [[ -n $staged && $staged_digest = "$(hash "${new[i]}")" ]] || { fail "Check staged file for $p"; exit 1; }
+            [[ -n $staged && $staged_digest = "${new_digests[i]}" ]] || { fail "Check staged file for $p"; exit 1; }
+            if [[ -n ${src_files[i]} ]]; then
+                cmp -s "${src_files[i]}" "$tmp" || { fail "Check staged file for $p"; exit 1; }
+            fi
             pending_i=$i
             pending_staged=$staged
             pending_digest=$staged_digest
@@ -477,7 +566,8 @@ apply_changes() {
             pending_i=-1
             pending_staged=
             pending_digest=
-            load "$p" && [[ $present = 1 && $value = "${new[i]}" ]] || { fail "Check $p and $backup"; exit 1; }
+            inspect_file "$p" && [[ $present = 1 && $f_digest = "${new_digests[i]}" && $f_mode = "$mode" ]] ||
+                { fail "Check $p and $backup"; exit 1; }
         fi
     done
     done_count=0
@@ -639,7 +729,7 @@ prepare_skills() {
             fail "Check skills/$name/SKILL.md name, description and body"
             return 1
         fi
-        record_plan_source "$root/skills/$name/SKILL.md" "$value" || return 1
+        record_plan_source "$root/skills/$name/SKILL.md" || return 1
         skill_docs[skill_count]=$value
         skill_count=$((skill_count+1))
     done
@@ -651,7 +741,7 @@ prepare_skills() {
         if [[ ! -e $dir && ! -L $dir && " $registry_skills " != *" $name "* ]]; then
             prune_candidates="${prune_candidates:+$prune_candidates }$name"
         elif load_skill_source "$name"; then
-            record_plan_source "$root/skills/$name/SKILL.md" "$value" || return 1
+            record_plan_source "$root/skills/$name/SKILL.md" || return 1
             skills_to_remove="${skills_to_remove:+$skills_to_remove }$name"
         else
             fail "Inspect invalid installed skill source skills/$name/SKILL.md"
@@ -660,8 +750,14 @@ prepare_skills() {
     done
     return 0
 }
+manifest_skill_extra_keys() {
+    local name=$1
+    printf %s "$previous" | awk -F '\t' -v pfx="skills/$name/" '
+        NR>1 && index($1, pfx)==1 && $1 != pfx "SKILL.md" && $1 != pfx "agents/openai.yaml" {print $1}
+    ' | LC_ALL=C sort
+}
 plan_skills() {
-    local name key path doc pol_mode policy enabled idx=0 installed_sorted
+    local name key path doc pol_mode policy enabled idx=0 installed_sorted extra_key
     for name in $chosen; do
         key=skills/$name
         path=$HOME/.agents/$key
@@ -677,8 +773,12 @@ plan_skills() {
         policy=$(render_openai_policy "$pol_mode") || { fail "Invalid invocation policy for $name"; return; }
         policy=${policy%.}
         # Publish the invocation policy first and remove it last.
-        plan_file "$key/agents/openai.yaml" "$path/agents/openai.yaml" 1 "$policy"
-        plan_file "$key/SKILL.md" "$path/SKILL.md" 1 "$doc"
+        plan_file "$key/agents/openai.yaml" "$path/agents/openai.yaml" 1 "$policy" 600 ""
+        while IFS= read -r extra_key; do
+            [[ -n $extra_key ]] || continue
+            plan_file "$extra_key" "$HOME/.agents/$extra_key" 0 "" "" ""
+        done < <(manifest_skill_extra_keys "$name")
+        plan_file "$key/SKILL.md" "$path/SKILL.md" 1 "$doc" 600 ""
     done
     enabled=0
     if [[ $source_ok = 0 ]]; then enabled=1; fi
@@ -688,36 +788,96 @@ plan_skills() {
         key=skills/$name
         path=$HOME/.agents/$key
         plan_file "$key/SKILL.md" "$path/SKILL.md" "$enabled"
+        while IFS= read -r extra_key; do
+            [[ -n $extra_key ]] || continue
+            plan_file "$extra_key" "$HOME/.agents/$extra_key" "$enabled"
+        done < <(manifest_skill_extra_keys "$name")
         plan_file "$key/agents/openai.yaml" "$path/agents/openai.yaml" "$enabled"
     done
 }
 manifest_skills() {
-    # Return only names with a complete document and policy pair.
-    printf %s "$previous" | awk -F '\t' -v count="${#files[@]}" -v helper="$handoff_helper" -v slug="$skill_pattern" -v limit="$skill_limit" '
+    # Validate v2, v3, or v4 manifest records and return installed skill names.
+    local core_list
+    core_list=$(IFS='|'; printf '%s' "${files[*]}")
+    printf %s "$previous" | awk -F '\t' \
+        -v count="${#files[@]}" \
+        -v helper="$handoff_helper" \
+        -v slug="$skill_pattern" \
+        -v limit="$skill_limit" \
+        -v cores="$core_list" '
+        function valid_abs_path(p) {
+            if (p !~ /^\// || p ~ /\/$/ || p ~ /\/\// || p ~ /\/\.(\/|$)/ || p ~ /\/\.\.(\/|$)/ || p ~ /[[:cntrl:]]/) return 0
+            return 1
+        }
+        function valid_rel_segments(rel,    a, n, k) {
+            if (rel == "" || rel ~ /^\// || rel ~ /\/$/ || rel ~ /\/\// || rel ~ /[[:cntrl:]]/) return 0
+            n = split(rel, a, "/")
+            for (k=1; k<=n; k++) {
+                if (a[k] == "" || a[k] == "." || a[k] == "..") return 0
+            }
+            return 1
+        }
+        BEGIN {
+            n_core = split(cores, c_arr, "|")
+            for (k=1; k<=n_core; k++) if (c_arr[k] != "") is_core[c_arr[k]] = 1
+        }
         NR==1 {
             if ($2=="" || $3=="" || $4=="") exit 1
-            if ($1=="v3" && NF==5 && $5 ~ /^(0|[1-9][0-9]*)$/) {version=3; expected=$5}
-            else if ($1!="v2" || NF!=4) exit 1
+            if ($1=="v4" && NF==5 && $5 ~ /^(0|[1-9][0-9]*)$/) {version=4; expected=$5; req_nf=7}
+            else if ($1=="v3" && NF==5 && $5 ~ /^(0|[1-9][0-9]*)$/) {version=3; expected=$5; req_nf=6}
+            else if ($1=="v2" && NF==4) {version=2; expected=0; req_nf=6}
+            else exit 1
             next
         }
-        NF!=6 || seen[$1]++ || $2=="" || $3=="" || $4=="" || $5=="" {exit 1}
-        $1=="codex" || $1=="agy" {agents++; next}
-        $1==helper {if (version!=3) exit 1; next}
+        NF!=req_nf || seen[$1]++ || seen_path[$2]++ {exit 1}
+        $1=="" || !valid_abs_path($2) || $3 !~ /^[a-f0-9]{64}$/ || $4 !~ /^[01]$/ || $5 !~ /^[012]$/ || $6=="" {exit 1}
+        $1=="codex" || $1=="agy" {
+            if (version==4 && $7!="-") exit 1
+            agents++
+            next
+        }
+        $1==helper {
+            if (version<3) exit 1
+            if (version==4 && $7!="700") exit 1
+            next
+        }
         /^skills\// {
-            split($1,p,"/")
-            name=p[2]
+            if (version<3) exit 1
+            nparts = split($1, p, "/")
+            if (nparts < 3) exit 1
+            name = p[2]
             if (name !~ slug || length(name)>limit) exit 1
-            if ($1=="skills/" name "/SKILL.md") {
+            rel = substr($1, length("skills/" name "/") + 1)
+            if (!valid_rel_segments(rel)) exit 1
+            skill_seen[name] = 1
+            if (rel == "SKILL.md") {
+                if (version==4 && $7!="600") exit 1
+                has_doc[name]++
                 docs++
                 printf "%s ", name
-            } else if ($1!="skills/" name "/agents/openai.yaml") exit 1
-            pairs[name]++
+            } else if (rel == "agents/openai.yaml") {
+                if (version==4 && $7!="600") exit 1
+                has_policy[name]++
+            } else if (version==4 && rel ~ /^scripts\/.+/) {
+                if ($7!="600" && $7!="700") exit 1
+            } else if (version==4 && rel ~ /^(references|assets)\/.+/) {
+                if ($7!="600") exit 1
+            } else {
+                exit 1
+            }
             next
         }
-        {snapshots++}
+        {
+            if (!is_core[$1]) exit 1
+            if (version==4) {
+                if ($1=="scripts/doctor.sh") { if ($7!="700") exit 1 }
+                else { if ($7!="600") exit 1 }
+            }
+            snapshots++
+        }
         END {
             if (!agents || snapshots!=count || docs!=expected) exit 1
-            for (name in pairs) if (pairs[name]!=2) exit 1
+            for (name in skill_seen) if (has_doc[name]!=1 || has_policy[name]!=1) exit 1
         }'
 }
 load_interactive_helper() {
@@ -790,7 +950,7 @@ run() {
     base=$HOME/.agentkit; meta=$base/manifest.tsv; lock=$base/.lock
     codex_dir=${CODEX_HOME:-$HOME/.codex}
     [[ $codex_dir != "$HOME/.gemini" && $codex_dir != "$base"* ]] || { fail "Use a separate CODEX_HOME"; exit 1; }
-    for tool in git awk shasum stat cat cp mv mkdir rm rmdir mktemp chmod date cut dirname uname ls; do
+    for tool in git awk shasum stat cat cmp cp mv mkdir rm rmdir mktemp chmod date cut dirname uname ls; do
         command -v "$tool" >/dev/null || fail "Install missing $tool"
     done
     [[ $(uname) = Darwin ]] || fail "Use macOS"
@@ -843,13 +1003,13 @@ run() {
         for f in codex agy; do
             load "$root/$f/AGENTS.md" && [[ -n $value && $value != *agentkit:* ]] ||
                 { fail "Check $f adapter. Use nonempty regular text without reserved markers"; exit 1; }
-            record_plan_source "$root/$f/AGENTS.md" "$value" || exit 1
+            record_plan_source "$root/$f/AGENTS.md" || exit 1
             if [[ $f = codex ]]; then codex_part=$value; else agy_part=$value; fi
         done
         shared=; index=0
         for f in "${files[@]}"; do
             load "$root/$f" && [[ -n $value ]] || { fail "Check source $f"; exit 1; }
-            record_plan_source "$root/$f" "$value" || exit 1
+            record_plan_source "$root/$f" || exit 1
             sources[index]=$value; index=$((index+1))
             if [[ $f = shared/* && $value = *agentkit:* ]]; then fail "Remove reserved markers from $f"; exit 1; fi
             if [[ $f = shared/* ]]; then shared+="$value"$'\n'; fi
@@ -878,7 +1038,7 @@ run() {
     if [[ $source_ok = 1 ]]; then
         load "$root/$handoff_helper" && [[ $present = 1 && -n $value ]] ||
             { fail "Check source $handoff_helper"; exit 1; }
-        record_plan_source "$root/$handoff_helper" "$value" || exit 1
+        record_plan_source "$root/$handoff_helper" || exit 1
         helper_source=$value
     fi
     plan_file "$handoff_helper" "$base/$handoff_helper" 1 "$helper_source"
@@ -932,14 +1092,14 @@ run() {
     fi
     if [[ $op = install && $c$a = 00 ]]; then warn "No CLI available, skipping installation"; return; fi
     value=$raw_meta; present=$had
-    if [[ $op = uninstall ]]; then queue "$meta" DELETE ""
+    if [[ $op = uninstall ]]; then queue "$meta" DELETE "" "600" ""
     else
-        prefix="v3"$'\t'"$branch"$'\t'"$rev"$'\t'
+        prefix="v4"$'\t'"$branch"$'\t'"$rev"$'\t'
         if [[ $n != 0 || $previous != "$prefix"* || ${previous#*$'\n'} != "$manifest" ]]; then
             timestamp=$(date -u +%FT%TZ) && [[ -n $timestamp ]] || { fail "Cannot date manifest"; exit 1; }
             payload="$prefix$timestamp"$'\t'"$skill_count"$'\n'"$manifest"
             checksum=$(hash "$payload") || { fail "Cannot hash manifest"; exit 1; }
-            queue "$meta" WRITE "$checksum"$'\n'"$payload"
+            queue "$meta" WRITE "$checksum"$'\n'"$payload" "600" ""
         else
             echo "UNCHANGED $meta"
         fi
@@ -949,7 +1109,7 @@ run() {
             load "$root/config/skills.conf" && [[ $present = 1 && $value = "$orig_registry_bytes" &&
                 $(identity "$root/config/skills.conf") = "$orig_registry_identity" ]] ||
                 { fail "Stale plan: config/skills.conf changed during selection"; exit 1; }
-            queue "$root/config/skills.conf" WRITE "$new_registry"
+            queue "$root/config/skills.conf" WRITE "$new_registry" "-" ""
         fi
     fi
     [[ $errors = 0 ]] || exit 1
