@@ -63,6 +63,15 @@ metadata_ok() {
     printf '%s\n' "$listing" | awk 'NR>1 && $1!="com.apple.provenance" {exit 1}'
 }
 identity() { stat -f '%d:%i:%Fm:%Fc:%Lp:%g' "$1"; }
+sort_words() {
+    local words=$1 item sorted
+    [[ -n $words ]] || return 0
+    sorted=$(for item in $words; do printf '%s\n' "$item"; done | LC_ALL=C sort) || return 1
+    printf %s "$sorted" | tr '\n' ' ' | sed 's/ $//'
+}
+is_executable_snapshot() {
+    [[ $1 = "$base/scripts/doctor.sh" || $1 = "$base/$handoff_helper" ]]
+}
 record_plan_source() {
     local p=$1 content=$2 h id
     h=$(hash "$content") || { fail "Cannot hash $p"; return 1; }
@@ -106,8 +115,11 @@ read_git_provenance() {
     return 0
 }
 queue() {
-    local path=$1 action=$2 data=$3 parent uh uid
-    if [[ $action = WRITE && $present = 1 && $value = "$data" ]]; then
+    local path=$1 action=$2 data=$3 parent uh uid mode_mismatch=0
+    if [[ $action = WRITE && $present = 1 ]] && is_executable_snapshot "$path" && [[ $(stat -f %Lp "$path") != 700 ]]; then
+        mode_mismatch=1
+    fi
+    if [[ $action = WRITE && $present = 1 && $value = "$data" && $mode_mismatch = 0 ]]; then
         if [[ $op = doctor ]]; then pass "Current $path"
         else
             echo "UNCHANGED $path"
@@ -130,7 +142,12 @@ queue() {
         metadata_ok "$path" || fail "Review owner, flags, ACL or extended attributes before changing $path"
         identities[n]=$(identity "$path")
     fi
-    if [[ $op = doctor ]]; then warn "Missing or outdated $path"
+    if [[ $op = doctor ]]; then
+        if [[ $mode_mismatch = 1 && $value = "$data" ]]; then
+            warn "Missing execute permission or wrong mode on $path (expected 700)"
+        else
+            warn "Missing or outdated $path"
+        fi
     elif [[ $action = DELETE ]]; then echo "DELETE $path"
     elif [[ $present = 1 ]]; then echo "UPDATE $path"
     else echo "CREATE $path"; fi
@@ -167,7 +184,17 @@ plan_file() {
         elif [[ $present = 1 ]]; then fail "Unowned file $path"; return
         fi
         if [[ $op = uninstall || $enabled = 0 ]]; then queue "$path" DELETE ""; return; fi
-        if [[ $source_ok = 0 ]]; then return; fi
+        if [[ $source_ok = 0 ]]; then
+            if [[ $op = doctor && $present = 1 ]]; then
+                if is_executable_snapshot "$path" && [[ $(stat -f %Lp "$path") != 700 ]]; then
+                    warn "Missing execute permission or wrong mode on $path (expected 700)"
+                    doctor_drift=1
+                else
+                    pass "Current $path"
+                fi
+            fi
+            return
+        fi
         created=1
     else
         before=$value
@@ -415,8 +442,8 @@ apply_changes() {
             fi
             printf %s "${new[i]}" > "$tmp"
             mode=600
-            if [[ ${existed[i]} = 1 ]]; then mode=$(stat -f %Lp "$p")
-            elif [[ $p = "$base/scripts/doctor.sh" || $p = "$base/$handoff_helper" ]]; then mode=700; fi
+            if is_executable_snapshot "$p"; then mode=700
+            elif [[ ${existed[i]} = 1 ]]; then mode=$(stat -f %Lp "$p"); fi
             chmod "$mode" "$tmp"
         fi
         unchanged || { fail "Destination changed $p"; exit 1; }
@@ -531,7 +558,7 @@ load_registry() {
     return 0
 }
 prepare_skills() {
-    local name dir
+    local name dir installed_sorted
     chosen=; skill_count=0; skill_docs=()
     skills_to_install=; skills_to_remove=; prune_candidates=
     if [[ $source_ok = 0 ]]; then return 0; fi
@@ -542,6 +569,8 @@ prepare_skills() {
     else
         chosen=$registry_skills
     fi
+    chosen=$(sort_words "$chosen") || { fail "Cannot sort skill list"; return 1; }
+    installed_sorted=$(sort_words "$installed_skills") || { fail "Cannot sort installed skills"; return 1; }
     # Registry and menu names are unique, validated slugs. Keep the exact
     # validated bytes for planning, before queuing even unrelated changes.
     for name in $chosen; do
@@ -555,7 +584,7 @@ prepare_skills() {
     done
     if [[ $selection_override = 1 ]]; then pass "Selection validated ($skill_count skills)"
     else pass "Registry validated ($skill_count skills)"; fi
-    for name in $installed_skills; do
+    for name in $installed_sorted; do
         [[ " $chosen " = *" $name "* ]] && continue
         dir=$root/skills/$name
         if [[ ! -e $dir && ! -L $dir && " $registry_skills " != *" $name "* ]]; then
@@ -571,7 +600,7 @@ prepare_skills() {
     return 0
 }
 plan_skills() {
-    local name key path doc policy enabled idx=0
+    local name key path doc policy enabled idx=0 installed_sorted
     policy=$'policy:\n  allow_implicit_invocation: false\n'
     for name in $chosen; do
         key=skills/$name
@@ -590,7 +619,8 @@ plan_skills() {
     done
     enabled=0
     if [[ $source_ok = 0 ]]; then enabled=1; fi
-    for name in $installed_skills; do
+    installed_sorted=$(sort_words "$installed_skills") || { fail "Cannot sort installed skills"; return; }
+    for name in $installed_sorted; do
         [[ " $chosen " = *" $name "* ]] && continue
         key=skills/$name
         path=$HOME/.agents/$key
@@ -638,7 +668,7 @@ run() {
     op=$1; shift
     dry=; non_interactive=0; allow_prune=0; allow_branch_switch=0; interactive=0; show_help=0
     selection_override=0; selected_skills=; registry_changed=0; selection_cancelled=0
-    branch_switched=0; installed_ver=; installed_branch=; installed_rev=
+    branch_switched=0; installed_ver=; installed_branch=; installed_rev=; doctor_drift=0
     plan_src_paths=(); plan_src_hashes=(); plan_src_identities=(); plan_src_count=0
     unchanged_paths=(); unchanged_hashes=(); unchanged_identities=(); unchanged_count=0
     orig_meta_present=0; orig_meta_bytes=; orig_meta_identity=; orig_skills_listing=
@@ -813,7 +843,27 @@ run() {
     [[ $auth_failed = 0 ]] || exit 1
     if [[ $op = doctor ]]; then
         if [[ $had = 1 ]]; then pass "Manifest and managed files checked"; fi
-        if ((n)); then warn "Run install --dry-run to review drift"; fi
+        if [[ $had = 1 && $source_ok = 1 ]]; then
+            if [[ $installed_branch != "$branch" ]]; then
+                warn "Branch drift: installed $installed_branch, checkout $branch"
+                doctor_drift=1
+            fi
+            if [[ $installed_rev != "$rev" ]]; then
+                warn "Revision drift: installed $installed_rev, checkout $rev"
+                doctor_drift=1
+            fi
+            if [[ $installed_branch = "$branch" && $installed_rev = "$rev" ]]; then
+                pass "Installed branch and revision match checkout ($branch $rev)"
+            fi
+        fi
+        if [[ $source_ok = 1 ]]; then
+            for f in scripts/doctor.sh "$handoff_helper"; do
+                if [[ ! -x $root/$f ]]; then
+                    warn "Missing execute permission on source $root/$f"
+                fi
+            done
+        fi
+        if (( n || doctor_drift )); then warn "Run install --dry-run to review drift"; fi
         echo "Verify instruction loading manually in new sessions"; return
     fi
     if [[ $op = install && $c$a = 00 ]]; then warn "No CLI available, skipping installation"; return; fi
@@ -830,7 +880,7 @@ run() {
             echo "UNCHANGED $meta"
         fi
         if [[ $interactive = 1 && $registry_changed = 1 ]]; then
-            new_registry=$(render_registry "$selected_skills")
+            new_registry=$(render_registry "$selected_skills" "$orig_registry_bytes")
             new_registry=${new_registry%.}
             load "$root/config/skills.conf" && [[ $present = 1 && $value = "$orig_registry_bytes" &&
                 $(identity "$root/config/skills.conf") = "$orig_registry_identity" ]] ||

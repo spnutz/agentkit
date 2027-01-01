@@ -52,14 +52,48 @@ same_skill_set() {
 }
 
 render_registry() {
-    local skills=$1 item out
-    if [[ -z $skills ]]; then
-        out='# One skill directory name per line. No skills enabled by default.'$'\n'
-    else
-        out='# One skill directory name per line.'$'\n'
-        for item in $skills; do
-            out+="$item"$'\n'
+    local skills=$1 original=${2-} eol=$'\n' line trimmed emitted= out= item added= rest has_nl
+    if [[ $original = *$'\r\n'* ]]; then
+        eol=$'\r\n'
+    fi
+    if [[ -n $original ]]; then
+        rest=$original
+        while [[ -n $rest ]]; do
+            if [[ $rest = *$'\n'* ]]; then
+                line=${rest%%$'\n'*}
+                rest=${rest#*$'\n'}
+                has_nl=1
+            else
+                line=$rest
+                rest=
+                has_nl=0
+            fi
+            trimmed=${line%$'\r'}
+            if [[ $trimmed =~ ^[[:space:]]*(#.*)?$ ]]; then
+                out+="$line"
+                if [[ $has_nl = 1 ]]; then out+=$'\n'; fi
+            elif [[ " $skills " = *" $trimmed "* ]]; then
+                out+="$line"
+                if [[ $has_nl = 1 ]]; then out+=$'\n'; fi
+                emitted="${emitted:+$emitted }$trimmed"
+            fi
         done
+    fi
+    for item in $skills; do
+        if [[ " $emitted " != *" $item "* ]]; then
+            added="${added:+$added }$item"
+        fi
+    done
+    if [[ -n $added ]]; then
+        added=$(sort_words "$added")
+        if [[ -n $out && $out != *$'\n' ]]; then
+            out+="$eol"
+        fi
+        for item in $added; do
+            out+="$item$eol"
+        done
+    elif [[ -z $out ]]; then
+        out="# One skill directory name per line. No skills enabled by default.$eol"
     fi
     printf '%s.' "$out"
 }

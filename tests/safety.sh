@@ -432,3 +432,46 @@ run_stale_case "Stale plan: destination changed $handoff_dest/SKILL.md" \
     "cp \"$t/hdoc-save\" \"$handoff_dest/SKILL.md\""
 
 echo "PASS stale plan revalidation under lock for registry, source, inventory, manifest, Git and destination"
+
+# PR 5: Helper execute bits check/repair and source + installed doctor branch/revision drift.
+./install.sh --non-interactive > "$t/log"
+assert_read_only ./scripts/doctor.sh > "$t/log"
+grep -Fq 'Installed branch and revision match checkout' "$t/log"
+assert_absent 'Missing execute|Branch drift|Revision drift|review drift' "$t/log"
+assert_read_only "$HOME/.agentkit/scripts/doctor.sh" > "$t/log"
+assert_absent 'Missing execute|review drift' "$t/log"
+
+# Strip execute bit from installed handoff.sh and verify both doctors report it read-only.
+chmod 600 "$HOME/.agentkit/scripts/handoff.sh"
+assert_read_only ./scripts/doctor.sh > "$t/log"
+grep -Fq "Missing execute permission or wrong mode on $HOME/.agentkit/scripts/handoff.sh" "$t/log"
+grep -Fq 'review drift' "$t/log"
+assert_read_only "$HOME/.agentkit/scripts/doctor.sh" > "$t/log"
+grep -Fq "Missing execute permission or wrong mode on $HOME/.agentkit/scripts/handoff.sh" "$t/log"
+grep -Fq 'review drift' "$t/log"
+assert_read_only ./install.sh --dry-run > "$t/log"
+grep -Fqx "UPDATE $HOME/.agentkit/scripts/handoff.sh" "$t/log"
+./install.sh --non-interactive > "$t/log"
+[[ $(stat -f %Lp "$HOME/.agentkit/scripts/handoff.sh") = 700 ]]
+
+# Strip execute bit from installed doctor.sh as well.
+chmod 600 "$HOME/.agentkit/scripts/doctor.sh"
+assert_read_only /bin/bash "$HOME/.agentkit/scripts/doctor.sh" > "$t/log"
+grep -Fq "Missing execute permission or wrong mode on $HOME/.agentkit/scripts/doctor.sh" "$t/log"
+./install.sh --non-interactive > "$t/log"
+[[ $(stat -f %Lp "$HOME/.agentkit/scripts/doctor.sh") = 700 ]]
+
+# Branch and revision drift reported by source doctor; installed doctor remains source-independent.
+git commit --allow-empty -q -m "advance revision"
+assert_read_only ./scripts/doctor.sh > "$t/log"
+grep -Fq 'Revision drift:' "$t/log"
+assert_absent 'Branch drift:' "$t/log"
+grep -Fq 'review drift' "$t/log"
+git checkout -qb machine/drifted
+assert_read_only ./scripts/doctor.sh > "$t/log"
+grep -Fq 'Branch drift: installed machine/pruned, checkout machine/drifted' "$t/log"
+grep -Fq 'Revision drift:' "$t/log"
+grep -Fq 'review drift' "$t/log"
+assert_read_only "$HOME/.agentkit/scripts/doctor.sh" > "$t/log"
+assert_absent 'Branch drift|Revision drift|review drift' "$t/log"
+echo "PASS helper mode diagnostics/repair and source/installed doctor drift reporting"

@@ -136,7 +136,7 @@ grep -q 'Updated config/skills.conf (not committed)' "$t/log"
 cmp "$r/skills/agentkit-handoff/SKILL.md" "$dest/agentkit-handoff/SKILL.md"
 [[ -f $dest/agentkit-handoff/agents/openai.yaml ]]
 [[ ! -e $dest/agentkit-resume/SKILL.md ]]
-printf '# One skill directory name per line.\nagentkit-handoff\n' > "$t/expected-reg"
+printf '# One skill directory name per line. No skills enabled by default.\nagentkit-handoff\n' > "$t/expected-reg"
 cmp "$t/expected-reg" "$reg"
 grep -q 'my personal skill' "$dest/personal/SKILL.md"
 assert_read_only ./scripts/doctor.sh > "$t/log"
@@ -177,7 +177,7 @@ awk '/^DELETE .*\/agentkit-resume\/SKILL\.md$/ {doc=NR}
      END {exit !(doc && policy>doc)}' "$t/log"
 [[ ! -e $dest/agentkit-resume/SKILL.md && ! -e $dest/agentkit-resume/agents/openai.yaml ]]
 cmp "$r/skills/zeta/SKILL.md" "$dest/zeta/SKILL.md"
-printf '# One skill directory name per line.\nagentkit-handoff\nzeta\n' > "$t/expected-reg"
+printf 'agentkit-handoff\nzeta\n' > "$t/expected-reg"
 cmp "$t/expected-reg" "$reg"
 grep -q 'my personal skill' "$dest/personal/SKILL.md"
 echo "PASS existing v3 add and remove skills"
@@ -321,7 +321,7 @@ grep -q '^v3' "$m"
 [[ -x $b/scripts/handoff.sh ]]
 cmp "$r/skills/agentkit-handoff/SKILL.md" "$dest/agentkit-handoff/SKILL.md"
 cmp "$r/skills/agentkit-resume/SKILL.md" "$dest/agentkit-resume/SKILL.md"
-printf '# One skill directory name per line.\nagentkit-handoff\nagentkit-resume\n' > "$t/expected-reg"
+printf '# One skill directory name per line. No skills enabled by default.\nagentkit-handoff\nagentkit-resume\n' > "$t/expected-reg"
 cmp "$t/expected-reg" "$reg"
 grep -q 'my personal skill' "$dest/personal/SKILL.md"
 assert_read_only ./scripts/doctor.sh > "$t/log"
@@ -329,6 +329,62 @@ grep -q '^Summary: .*0 failures' "$t/log"
 assert_absent 'review drift' "$t/log"
 grep -q 'Registry validated (2 skills)' "$t/log"
 echo "PASS interactive upgrade from manifest v2 to v3"
+
+# PR 5: Deterministic canonical order, historical order normalization,
+# zero subsequent writes across modes, and registry comments/blank lines/CRLF/order preservation.
+printf '# top comment\r\n\r\nagentkit-resume\r\n# mid comment\r\nagentkit-handoff\r\n' > "$reg"
+cp "$reg" "$t/crlf-reg"
+./install.sh --non-interactive > "$t/log"
+# Manifest skill records must be in C-locale canonical order (agentkit-handoff before agentkit-resume).
+awk -F '\t' '/^skills\/agentkit-handoff\/SKILL.md\t/ {h=NR}
+             /^skills\/agentkit-resume\/SKILL.md\t/ {r=NR}
+             END {exit !(h && r && h<r)}' "$m"
+steady=$(snapshot_state "$HOME" "$r/config")
+./install.sh --non-interactive > "$t/log"
+grep -q 'install changes: 0' "$t/log"
+assert_state "$steady" "$HOME" "$r/config"
+run_interactive $'c\n'
+grep -q 'No changes to apply.' "$t/log"
+assert_state "$steady" "$HOME" "$r/config"
+cmp "$t/crlf-reg" "$reg"
+
+# Historical non-canonical manifest ordering: allow one normalization, then zero writes across modes.
+tail -n +2 "$m" | awk '
+    /^skills\/agentkit-handoff\// {h[++hc]=$0; next}
+    /^skills\/agentkit-resume\// {r[++rc]=$0; next}
+    {print}
+    END {for (i=1;i<=rc;i++) print r[i]; for (i=1;i<=hc;i++) print h[i]}
+' > "$t/noncanon-payload"
+write_manifest "$t/noncanon-payload" "$m"
+./install.sh --non-interactive > "$t/log"
+grep -q "^UPDATE $m" "$t/log"
+awk -F '\t' '/^skills\/agentkit-handoff\/SKILL.md\t/ {h=NR}
+             /^skills\/agentkit-resume\/SKILL.md\t/ {r=NR}
+             END {exit !(h && r && h<r)}' "$m"
+steady=$(snapshot_state "$HOME" "$r/config")
+./install.sh --non-interactive > "$t/log"
+grep -q 'install changes: 0' "$t/log"
+assert_state "$steady" "$HOME" "$r/config"
+run_interactive $'c\n'
+grep -q 'No changes to apply.' "$t/log"
+assert_state "$steady" "$HOME" "$r/config"
+
+# Interactive edit preserves comments, blank lines, CRLF and retained selection order.
+mkdir -p "$r/skills/alpha-extra"
+printf '%s\n' --- 'name: alpha-extra' 'description: Synthetic extra skill' --- 'Extra body.' > "$r/skills/alpha-extra/SKILL.md"
+# Available: 1=agentkit-handoff (x), 2=agentkit-resume (x), 3=alpha-extra ( )
+# Toggle 3 on (adds alpha-extra while keeping resume before handoff and CRLF/comments).
+run_interactive $'3\nc\ny\n'
+printf '# top comment\r\n\r\nagentkit-resume\r\n# mid comment\r\nagentkit-handoff\r\nalpha-extra\r\n' > "$t/expected-crlf"
+cmp "$t/expected-crlf" "$reg"
+# Toggle 1 off (removes handoff, keeps comments, blank lines, CRLF, resume then alpha-extra).
+run_interactive $'1\nc\ny\n'
+printf '# top comment\r\n\r\nagentkit-resume\r\n# mid comment\r\nalpha-extra\r\n' > "$t/expected-crlf2"
+cmp "$t/expected-crlf2" "$reg"
+rm -rf "$r/skills/alpha-extra"
+printf '# One skill directory name per line.\nagentkit-handoff\nagentkit-resume\n' > "$reg"
+./install.sh --non-interactive --allow-prune > "$t/log"
+echo "PASS deterministic canonical order, normalization and registry formatting preservation"
 
 # Verify uninstall preserves unowned personal skill
 ./uninstall.sh > "$t/log"
