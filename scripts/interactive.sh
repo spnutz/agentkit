@@ -95,7 +95,12 @@ discover_skills() {
         fi
         avail_count=$((avail_count+1))
     done
-    for name in $registry_skills; do
+    # Only an absent, unregistered installed skill can proceed to prune review.
+    for name in $registry_skills $installed_skills; do
+        if [[ " $registry_skills " != *" $name "* &&
+              ! -e $root/skills/$name && ! -L $root/skills/$name ]]; then
+            continue
+        fi
         local found=0 idx
         for ((idx=0; idx<avail_count; idx++)); do
             if [[ ${avail_names[idx]} = "$name" ]]; then
@@ -112,7 +117,7 @@ discover_skills() {
 }
 
 print_skill_menu() {
-    local manifest_summary cli_summary orphaned= idx name mark tag
+    local manifest_summary cli_summary unavailable= idx name mark tag
     if [[ $had = 0 ]]; then
         manifest_summary="none (fresh install)"
     else
@@ -147,11 +152,11 @@ print_skill_menu() {
             fi
         done
         if [[ $in_avail = 0 ]]; then
-            orphaned="${orphaned:+$orphaned }$name"
+            unavailable="${unavailable:+$unavailable }$name"
         fi
     done
-    if [[ -n $orphaned ]]; then
-        printf 'Installed skills unavailable for selection (review required): %s\n\n' "$orphaned"
+    if [[ -n $unavailable ]]; then
+        printf 'Installed skills unavailable for selection (review required): %s\n\n' "$unavailable"
     fi
 
     printf 'Available Skills:\n\n'
@@ -284,7 +289,7 @@ confirm_install_plan() {
     if [[ ${registry_changed:-0} = 1 ]]; then
         printf 'Skill registry: config/skills.conf will be updated\n'
     fi
-    if [[ -n $prune_candidates ]]; then
+    if [[ -n ${prune_candidates:-} ]]; then
         printf 'Installed skills absent from this checkout: %s\n' "$prune_candidates"
         confirm_yes 'Prune these managed skills?' || return 1
     fi

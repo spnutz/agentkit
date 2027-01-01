@@ -45,10 +45,6 @@ run_interactive() {
     printf '%s' "$input" | env AGENTKIT_FORCE_INTERACTIVE=1 ./install.sh > "$t/log" 2>&1
 }
 
-write_manifest() {
-    { shasum -a 256 < "$t/payload" | cut -d' ' -f1; cat "$t/payload"; } > "$m"
-}
-
 # 17. CLI Help & Invalid Arguments
 status_is 0 ./install.sh --help
 grep -q -- '--non-interactive' "$t/log"
@@ -215,9 +211,20 @@ echo "PASS manifest and registry rollback, backup integrity and transaction clea
 
 # Machine branch switching: installed skill missing from another branch is clearly listed for removal
 git symbolic-ref HEAD refs/heads/machine/test
-rm -rf "$r/skills/zeta"
 printf '# One skill directory name per line.\nagentkit-handoff\n' > "$reg"
 s=$(snapshot_state "$HOME" "$r/config")
+# Damaged installed sources must fail before the menu can accept q or EOF.
+mv skills/zeta/SKILL.md "$t/zeta"
+status_is 1 env AGENTKIT_FORCE_INTERACTIVE=1 ./install.sh < /dev/null
+assert_absent 'Selection:|^(CREATE|UPDATE|DELETE) ' "$t/log"
+assert_state "$s" "$HOME" "$r/config"
+printf '%s\n' --- 'name: zeta' 'description: first' 'description: second' --- body > skills/zeta/SKILL.md
+status_is 1 env AGENTKIT_FORCE_INTERACTIVE=1 ./install.sh <<< q
+grep -q 'Check skills/zeta/SKILL.md' "$t/log"
+assert_absent 'Selection:|^(CREATE|UPDATE|DELETE) ' "$t/log"
+assert_state "$s" "$HOME" "$r/config"
+echo "PASS damaged unregistered installed skills block discovery before selection"
+rm -rf "$r/skills/zeta"
 for answer in '' $'\n' $'n\n' $'maybe\n' $'y\nn\n' $'y\n'; do
     run_interactive $'1 2\nc\n'"$answer"
     grep -Fq 'Prune these managed skills? [y/N]' "$t/log"
@@ -241,7 +248,7 @@ printf '# One skill directory name per line. No skills enabled by default.\n' > 
 # Convert installed v3 (0 skills) to legacy v2 manifest (without scripts/handoff.sh)
 rm "$b/scripts/handoff.sh"
 tail -n +2 "$m" | awk 'BEGIN {FS=OFS="\t"} NR==1 {$1="v2"; NF=4} $1!="scripts/handoff.sh" {print}' > "$t/payload"
-write_manifest
+write_manifest "$t/payload" "$m"
 run_interactive $'1 2\nc\ny\n'
 grep -q 'Installed manifest: v2 (upgrade to v3)' "$t/log"
 grep -q '^v3' "$m"

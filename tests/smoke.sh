@@ -26,9 +26,6 @@ for cli in codex agy; do ln -s /usr/bin/true "$t/bin/$cli"; done
 i() { if [[ $# = 0 ]]; then ./install.sh --non-interactive > "$t/log"; else ./install.sh "$@" > "$t/log"; fi; }
 u() { ./uninstall.sh "$@" > "$t/log"; }
 bad() { if "$@" > "$t/log" 2>&1; then echo "Expected failure"; exit 1; fi; }
-write_manifest() {
-    { shasum -a 256 < "$t/payload" | cut -d' ' -f1; cat "$t/payload"; } > "$m"
-}
 fail_manifest_write() {
     local before backup
     before=$(snapshot_state --rollback "$HOME" "$r/config")
@@ -64,7 +61,7 @@ echo "PASS fresh, spaces, repeat, dry runs, doctor"
 # Build a v2 fixture from before the handoff helper was managed.
 rm "$b/scripts/handoff.sh"
 tail -n +2 "$m" | awk 'BEGIN {FS=OFS="\t"} NR==1 {$1="v2"; NF=4} $1!="scripts/handoff.sh" {print}' > "$t/payload"
-write_manifest
+write_manifest "$t/payload" "$m"
 cp "$m" "$t/v2"
 dest=$HOME/.agents/skills
 mkdir -p "$dest/personal" "$b/handoffs"
@@ -118,7 +115,7 @@ assert_read_only "$b/scripts/doctor.sh" > "$t/log"
 cp "$m" "$t/v3"
 for mutation in '$d' 's|^skills/beta/agents/|skills/gamma/agents/|' '2s/2$/1/'; do
     sed "1d;$mutation" "$t/v3" > "$t/payload"
-    write_manifest
+    write_manifest "$t/payload" "$m"
     bad ./uninstall.sh
     grep -q 'corrupt manifest' "$t/log"
     [[ -f $dest/beta/SKILL.md ]]

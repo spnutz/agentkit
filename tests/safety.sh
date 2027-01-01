@@ -96,7 +96,25 @@ rm "$t/bin/ls"
 echo "PASS missing, unsafe, inaccessible and unlistable roots"
 
 src=skills/agentkit-resume
+# Removing a valid skill from the registry needs no prune authorization.
+./install.sh --non-interactive > "$t/log"
+assert_absent 'Prune candidates:' "$t/log"
+[[ ! -e $doc && ! -e $policy ]]
+grep -Fxq '# machine selection' "$reg"
+printf 'agentkit-resume\n' > "$reg"
+./install.sh --non-interactive > "$t/log"
+cmp "$src/SKILL.md" "$doc"
+[[ -f $policy ]]
+echo "PASS explicit registry deselection without prune authorization"
+
 mv "$src/SKILL.md" "$t/original"
+for header in 'description: >' 'description: "unfinished' $'description: Test\nname: agentkit-resume'; do
+    printf '%s\n' --- 'name: agentkit-resume' "$header" --- body > "$src/SKILL.md"
+    reject_source "${allow[@]}"
+done
+echo "PASS malformed selected metadata prevents planning even with prune authorization"
+rm "$src/SKILL.md"
+printf '# machine selection\n' > "$reg"
 # An invalid installed source is not an orphan, even after registry removal.
 reject_source "${allow[@]}"
 printf 'agentkit-handoff\nagentkit-resume\n' > "$reg"
@@ -135,7 +153,7 @@ grep -q 'corrupt manifest' "$t/log"
 # Even a correctly checksummed manifest needs valid snapshot ownership.
 tail -n +2 "$t/valid" | awk -F '\t' 'BEGIN {OFS=FS}
     $1=="skills/agentkit-resume/SKILL.md" {$4=0} {print}' > "$t/payload"
-{ shasum -a 256 < "$t/payload" | cut -d' ' -f1; cat "$t/payload"; } > "$manifest"
+write_manifest "$t/payload" "$manifest"
 reject_install "${allow[@]}"
 grep -q 'Restore snapshot ownership' "$t/log"
 cp "$t/valid" "$manifest"
