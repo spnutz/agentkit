@@ -14,6 +14,7 @@ mkdir "$HOME" "$t/bin"
 cd "$(dirname "$0")/.."
 r="$t/source repo"
 mkdir "$r"
+source tests/helpers.bash
 cp -R shared scripts codex agy *.sh "$r/"
 cd "$r"
 # A machine branch can have real skills enabled, including the fixture names.
@@ -25,41 +26,40 @@ for cli in codex agy; do ln -s /usr/bin/true "$t/bin/$cli"; done
 i() { if [[ $# = 0 ]]; then ./install.sh --non-interactive > "$t/log"; else ./install.sh "$@" > "$t/log"; fi; }
 u() { ./uninstall.sh "$@" > "$t/log"; }
 bad() { if "$@" > "$t/log" 2>&1; then echo "Expected failure"; exit 1; fi; }
-snapshot() { (cd "$HOME"; find . -print; find . -type f -exec shasum {} +); }
 write_manifest() {
     { shasum -a 256 < "$t/payload" | cut -d' ' -f1; cat "$t/payload"; } > "$m"
 }
 fail_manifest_write() {
-    cat > "$t/bin/mv" <<'MOCK'
-#!/bin/bash
-case "$*" in */manifest.tsv) exit 1;; esac
-exec /bin/mv "$@"
-MOCK
-    chmod +x "$t/bin/mv"
+    local before backup
+    before=$(snapshot_state --rollback "$HOME" "$r/config")
+    inject_publish_failure "$m"
     bad ./install.sh --non-interactive
-    rm "$t/bin/mv"
+    verify_publish_failure
+    backup=$(sed -n 's/^.*Backup //p' "$t/log")
+    verify_backup "$backup" "$@"
+    assert_state "$before" --rollback --exclude-backup "$backup" "$HOME" "$r/config"
 }
 c=$HOME/.codex/AGENTS.md
 a=$HOME/.gemini/AGENTS.md
 b=$HOME/.agentkit
 m=$b/manifest.tsv
-i --dry-run
+assert_read_only i --dry-run
 grep -q "^CREATE $c" "$t/log"
 [[ -z $(ls -A "$HOME") ]]
 i
 grep -q 'Communicate in Thai' "$c"
 grep -q 'Communicate in Thai' "$a"
-s=$(snapshot)
+s=$(snapshot_state "$HOME" config)
 i
 grep -q "^UNCHANGED $c" "$t/log"
+assert_state "$s" "$HOME" config
 u --dry-run
 grep -q "^DELETE $a" "$t/log"
-[[ $s = "$(snapshot)" ]]
-"$b/scripts/doctor.sh" > "$t/log"
-./scripts/doctor.sh > "$t/log"
+assert_state "$s" "$HOME" config
+assert_read_only "$b/scripts/doctor.sh" > "$t/log"
+assert_read_only ./scripts/doctor.sh > "$t/log"
 grep -q '^Summary: .*0 failures' "$t/log"
-if grep -Eq '^(WRITE|CREATE|UPDATE|DELETE) ' "$t/log"; then exit 1; fi
-[[ $s = "$(snapshot)" ]]
+assert_absent '^(WRITE|CREATE|UPDATE|DELETE) ' "$t/log"
 echo "PASS fresh, spaces, repeat, dry runs, doctor"
 # Build a v2 fixture from before the handoff helper was managed.
 rm "$b/scripts/handoff.sh"
@@ -75,13 +75,13 @@ for name in alpha beta; do
     printf '%s\n' --- "name: $name" 'description: Synthetic test' --- 'Test only.' > "skills/$name/SKILL.md"
 done
 printf ' # test\r\n\nalpha\r\nbeta' > "$reg"
-s=$(snapshot)
+s=$(snapshot_state "$HOME" config)
 i --dry-run
-if grep -q 'Changing installed branch' "$t/log"; then exit 1; fi
+assert_absent 'Changing installed branch' "$t/log"
 awk '/^CREATE .*\/alpha\/agents\/openai.yaml$/ {policy=NR}
      /^CREATE .*\/alpha\/SKILL.md$/ {doc=NR}
      END {exit !(policy && doc>policy)}' "$t/log"
-[[ $s = "$(snapshot)" ]]
+assert_state "$s" "$HOME" config
 cat > "$t/bin/shasum" <<'MOCK'
 #!/bin/bash
 cat > "$TMPDIR/hash-input"
@@ -98,8 +98,11 @@ ln -s /usr/bin/false "$t/bin/date"
 bad ./install.sh --non-interactive
 grep -q 'Cannot date manifest' "$t/log"
 rm "$t/bin/date"
-[[ $s = "$(snapshot)" ]]
-fail_manifest_write
+assert_state "$s" "$HOME" config
+# Empty directories may remain after rollback. Seed only the expected parents
+# so the snapshot detects unexpected temporary files and staging directories.
+mkdir -p "$b/backups" "$dest/alpha/agents" "$dest/beta/agents"
+fail_manifest_write "$m"
 cmp "$m" "$t/v2"
 [[ ! -e $dest/alpha/SKILL.md && ! -e $dest/beta/agents/openai.yaml ]]
 i
@@ -107,9 +110,11 @@ grep -q '^v3' "$m"
 printf 'policy:\n  allow_implicit_invocation: false\n' > "$t/expected-policy"
 cmp "$t/expected-policy" "$dest/alpha/agents/openai.yaml"
 cmp skills/alpha/SKILL.md "$dest/alpha/SKILL.md"
+steady=$(snapshot_state "$HOME" config)
 i
+assert_state "$steady" "$HOME" config
 grep -q 'install changes: 0' "$t/log"
-"$b/scripts/doctor.sh" > "$t/log"
+assert_read_only "$b/scripts/doctor.sh" > "$t/log"
 cp "$m" "$t/v3"
 for mutation in '$d' 's|^skills/beta/agents/|skills/gamma/agents/|' '2s/2$/1/'; do
     sed "1d;$mutation" "$t/v3" > "$t/payload"
@@ -120,11 +125,13 @@ for mutation in '$d' 's|^skills/beta/agents/|skills/gamma/agents/|' '2s/2$/1/'; 
 done
 cp "$t/v3" "$m"
 echo "PASS skill upgrade, rollback, repeat and installed doctor"
-s=$(snapshot)
+runtime=$(snapshot_state "$HOME")
 for invalid in '../escape' '$(touch BAD)' 'alpha alpha' $'alpha\nalpha' 'a--b' 'Alpha' missing; do
     echo "$invalid" > "$reg"
+    s=$(snapshot_state "$HOME" config)
     bad ./install.sh --non-interactive
-    [[ ! -e BAD && $s = "$(snapshot)" ]]
+    [[ ! -e BAD ]]
+    assert_state "$s" "$HOME" config
 done
 echo alpha > "$reg"
 mv skills/alpha/SKILL.md "$t/doc"
@@ -144,44 +151,46 @@ bad ./install.sh --non-interactive
 sed '$d' "$t/doc" > skills/alpha/SKILL.md
 bad ./install.sh --non-interactive
 mv "$t/doc" skills/alpha/SKILL.md
-./scripts/doctor.sh > "$t/log"
+assert_state "$runtime" "$HOME"
+s=$(snapshot_state "$HOME" config)
+assert_read_only ./scripts/doctor.sh > "$t/log"
 grep -q 'review drift' "$t/log"
 rm "$t/bin/codex" "$t/bin/agy"
 i
 grep -q 'skipping installation' "$t/log"
-if grep -Eq '^(CREATE|UPDATE|DELETE) ' "$t/log"; then exit 1; fi
-[[ $s = "$(snapshot)" ]]
+assert_absent '^(CREATE|UPDATE|DELETE) ' "$t/log"
+assert_state "$s" "$HOME" config
 for cli in codex agy; do ln -s /usr/bin/true "$t/bin/$cli"; done
 policy=$dest/beta/agents/openai.yaml
 mv "$policy" "$t/policy"
 ln -s "$t/policy" "$policy"
 bad ./install.sh --non-interactive
-bad "$b/scripts/doctor.sh"
+assert_read_only bad "$b/scripts/doctor.sh"
 bad ./uninstall.sh
 rm "$policy"
 cp "$t/policy" "$policy"
 echo edited >> "$policy"
 bad ./install.sh --non-interactive
-bad "$b/scripts/doctor.sh"
+assert_read_only bad "$b/scripts/doctor.sh"
 bad ./uninstall.sh
 mv "$t/policy" "$policy"
 echo "PASS skill metadata, source drift, missing CLIs and policy conflicts"
 echo edited >> "$dest/beta/SKILL.md"
 bad ./install.sh --non-interactive
 bad ./uninstall.sh
-bad ./scripts/doctor.sh
+assert_read_only bad ./scripts/doctor.sh
 cp skills/beta/SKILL.md "$dest/beta/SKILL.md"
 echo changed >> skills/alpha/SKILL.md
-i --dry-run
+assert_read_only i --dry-run
 awk '/^DELETE .*\/beta\/agents\/openai.yaml$/ {policy=NR}
      /^DELETE .*\/beta\/SKILL.md$/ {doc=NR}
      END {exit !(doc && policy>doc)}' "$t/log"
 grep -q "^UPDATE $dest/alpha/SKILL.md" "$t/log"
-fail_manifest_write
+fail_manifest_write "$dest/alpha/SKILL.md" "$dest/beta/SKILL.md" "$dest/beta/agents/openai.yaml" "$m"
 cmp "$m" "$t/v3"
 cmp "$dest/beta/SKILL.md" skills/beta/SKILL.md
 cmp "$dest/beta/agents/openai.yaml" "$t/expected-policy"
-"$b/scripts/doctor.sh" > "$t/log"
+assert_read_only "$b/scripts/doctor.sh" > "$t/log"
 i
 [[ ! -e $dest/beta/SKILL.md && ! -e $dest/beta/agents/openai.yaml ]]
 grep -q "$dest/beta/SKILL.md" "$b"/backups/*/index.tsv
@@ -202,9 +211,9 @@ rm "$dest/beta/agents/.personal"
 i
 cmp skills/beta/SKILL.md "$dest/beta/SKILL.md"
 rm "$reg"
-"$b/scripts/doctor.sh" > "$t/log"
-bad ./scripts/doctor.sh
-u --dry-run
+assert_read_only "$b/scripts/doctor.sh" > "$t/log"
+assert_read_only bad ./scripts/doctor.sh
+assert_read_only u --dry-run
 [[ -f $dest/alpha/SKILL.md ]]
 u
 u
@@ -226,7 +235,7 @@ for mutation in '$d' '3d' '/^codex/s/	1	0	/	0	0	/' '/^agy/s/	1	0	/	1	2	/'; do
     bad ./install.sh --non-interactive
     [[ -f $c && -f $a && -f $m ]]
 done
-bad ./scripts/doctor.sh
+assert_read_only bad ./scripts/doctor.sh
 grep -q 'Summary: .*1 failures' "$t/log"
 rm "$m"
 bad ./uninstall.sh
@@ -255,7 +264,7 @@ i
 find "$b/backups" -type f -exec cmp -s "$t/original" {} \; -print | grep . >/dev/null
 echo after >> "$c"
 echo updated >> shared/rules/git.md
-i --dry-run
+assert_read_only i --dry-run
 grep -q "^UPDATE $c" "$t/log"
 i
 grep -q updated "$c"
@@ -268,7 +277,9 @@ echo ../.. > "$wt/commondir"
 echo 'ref: refs/heads/machine/test' > "$wt/HEAD"
 git -C "$t/other" worktree list --porcelain | grep -F "$t/other"
 cp -R config skills shared scripts codex agy *.sh "$t/other/"
+check=$(snapshot_state "$HOME" "$t/other/config")
 (cd "$t/other"; ./install.sh --dry-run > "$t/log")
+assert_state "$check" "$HOME" "$t/other/config"
 grep -q updated "$c"
 grep -q 'Changing installed branch' "$t/log"
 u
@@ -355,7 +366,7 @@ touch "$CODEX_HOME/AGENTS.md"
 chmod 400 "$CODEX_HOME/AGENTS.md"
 bad ./install.sh --non-interactive
 chmod 600 "$CODEX_HOME/AGENTS.md"
-fail_manifest_write
+fail_manifest_write "$CODEX_HOME/AGENTS.md"
 [[ ! -s $CODEX_HOME/AGENTS.md && ! -e $m && ! -e $b/shared/AGENTS.md ]]
 echo "PASS permissions and rollback"
 printf 'personal' > "$CODEX_HOME/AGENTS.md"

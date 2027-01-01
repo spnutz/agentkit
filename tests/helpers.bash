@@ -1,0 +1,92 @@
+# Shared assertions for the disposable Bash 3.2 test environments.
+assert_absent() {
+    local status=0
+    grep -E "$@" >/dev/null || status=$?
+    if [[ $status != 1 ]]; then
+        printf 'Expected no matches, grep returned %s for %s\n' "$status" "$*" >&2
+        exit 1
+    fi
+}
+
+copy_installer_fixture() {
+    local target=$1
+    cp -R shared scripts codex agy install.sh uninstall.sh "$target/"
+    mkdir "$target/config" "$target/skills"
+    cp -R skills/agentkit-handoff skills/agentkit-resume "$target/skills/"
+    printf '# One skill directory name per line. No skills enabled by default.\n' > "$target/config/skills.conf"
+}
+
+# Rollback can replace files with new inodes. Read-only operations must preserve
+# identities as well as paths, modes and bytes. Sort independently of find order.
+snapshot_state() {
+    local format='%N %Lp %i %Fm %Fc' skip=
+    if [[ $1 = --rollback ]]; then
+        format='%N %Lp'
+        shift
+    fi
+    if [[ $1 = --exclude-backup ]]; then
+        skip=$2
+        shift 2
+    fi
+    find "$@" -path "$skip" -prune -o -exec stat -f "$format" {} + | LC_ALL=C sort || return 1
+    find "$@" -path "$skip" -prune -o -type f -exec shasum -a 256 {} + | LC_ALL=C sort || return 1
+}
+
+assert_state() {
+    local expected=$1 actual
+    shift
+    actual=$(snapshot_state "$@")
+    if [[ $actual != "$expected" ]]; then
+        diff -u <(printf '%s\n' "$expected") <(printf '%s\n' "$actual")
+        exit 1
+    fi
+}
+
+# Run from the fixture root so this also covers registry staging files.
+assert_read_only() {
+    local initial
+    initial=$(snapshot_state "$HOME" "$PWD/config")
+    "$@"
+    assert_state "$initial" "$HOME" "$PWD/config"
+}
+
+# Fail only the rename to the exact requested path. Record that the mock fired.
+inject_publish_failure() {
+    [[ $TMPDIR = /private/tmp/agentkit* && $HOME = "$TMPDIR/home" ]]
+    export FAIL_DESTINATION=$1
+    cat > "$TMPDIR/bin/mv" <<'MOCK'
+#!/bin/bash
+if [[ ${!#} = "$FAIL_DESTINATION" ]]; then
+    printf '%s\n' "$FAIL_DESTINATION" > "$TMPDIR/injected"
+    exit 1
+fi
+exec /bin/mv "$@"
+MOCK
+    chmod +x "$TMPDIR/bin/mv"
+}
+
+verify_publish_failure() {
+    rm "$TMPDIR/bin/mv"
+    [[ $(cat "$TMPDIR/injected") = "$FAIL_DESTINATION" ]]
+    rm "$TMPDIR/injected"
+    unset FAIL_DESTINATION
+    [[ ! -e $HOME/.agentkit/.lock && ! -L $HOME/.agentkit/.lock ]]
+}
+
+# Compare each indexed copy with its restored file. The rollback snapshot
+# independently verifies those files against the pre-transaction digests.
+verify_backup() {
+    local dir=$1 id path
+    shift
+    [[ $dir = "$HOME/.agentkit/backups/"* && -d $dir && ! -L $dir ]]
+    [[ -f $dir/index.tsv && ! -L $dir/index.tsv ]]
+    : > "$TMPDIR/backup-paths"
+    while IFS=$'\t' read -r id path; do
+        [[ $id =~ ^[0-9]+$ && -f $dir/$id && ! -L $dir/$id ]]
+        printf '%s\n' "$path" >> "$TMPDIR/backup-paths"
+        cmp "$path" "$dir/$id"
+    done < "$dir/index.tsv"
+    printf '%s\n' "$@" | LC_ALL=C sort > "$TMPDIR/expected-paths"
+    LC_ALL=C sort "$TMPDIR/backup-paths" | cmp "$TMPDIR/expected-paths" -
+    [[ $(find "$dir" -mindepth 1 | wc -l) -eq $(($#+1)) ]]
+}
