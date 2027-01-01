@@ -57,7 +57,9 @@ The installer concatenates the five shared files in table order and appends the 
 Use a named Git branch at the checkout root. An unborn branch works. Review uncommitted edits first. Use a physical HOME path without symlinks. Files must be readable text and their directories writable for changes.
 
 ```bash
-bash -n install.sh uninstall.sh scripts/*.sh tests/helpers.bash tests/*.sh
+for file in install.sh uninstall.sh scripts/*.sh tests/helpers.bash tests/*.sh; do
+    /bin/bash -n "$file" || exit 1
+done
 ./tests/safety.sh
 ./tests/smoke.sh
 ./tests/interactive.sh

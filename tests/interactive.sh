@@ -405,6 +405,31 @@ printf '# One skill directory name per line.\nagentkit-handoff\nagentkit-resume\
 ./install.sh --non-interactive --allow-prune > "$t/log"
 echo "PASS deterministic canonical order, normalization and registry formatting preservation"
 
+# Review P2-02: Registry rendering failure (e.g., sort failing on newly added skill)
+# must fail the entire transaction before queuing/mutating any file.
+printf 'agentkit-handoff\n' > "$reg"
+./install.sh --non-interactive > "$t/log"
+rm -f "$t/sort-hooked" "$t/sort-in"
+cat > "$t/bin/sort" <<'MOCK'
+#!/bin/bash
+cat > "$TMPDIR/sort-in"
+if [[ ! -f $TMPDIR/sort-hooked && $(cat "$TMPDIR/sort-in") = agentkit-resume ]]; then
+    : > "$TMPDIR/sort-hooked"
+    exit 1
+fi
+exec /usr/bin/sort "$@" < "$TMPDIR/sort-in"
+MOCK
+chmod +x "$t/bin/sort"
+s=$(snapshot_state "$HOME" "$r/config")
+status=0
+run_interactive $'2\nc\ny\n' || status=$?
+rm -f "$t/bin/sort" "$t/sort-in"
+[[ $status = 1 && -f $t/sort-hooked ]]
+grep -Fq 'Cannot render updated config/skills.conf' "$t/log"
+assert_state "$s" "$HOME" "$r/config"
+[[ ! -e $dest/agentkit-resume/SKILL.md ]]
+echo "PASS P2-02 registry rendering sort failure aborts transaction without mutations"
+
 # Verify uninstall preserves unowned personal skill
 ./uninstall.sh > "$t/log"
 [[ ! -e $dest/agentkit-handoff/SKILL.md && ! -e $dest/agentkit-resume/SKILL.md ]]

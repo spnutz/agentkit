@@ -33,7 +33,9 @@ This document captures the working conventions, safety rules, and verification p
 Run from the repository root (each script isolates itself under `/private/tmp` with `env -i`):
 
 ```bash
-bash -n install.sh uninstall.sh scripts/*.sh tests/helpers.bash tests/*.sh
+for file in install.sh uninstall.sh scripts/*.sh tests/helpers.bash tests/*.sh; do
+    /bin/bash -n "$file" || exit 1
+done
 ./tests/safety.sh
 ./tests/smoke.sh
 ./tests/interactive.sh

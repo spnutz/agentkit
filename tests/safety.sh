@@ -486,3 +486,110 @@ grep -Fq 'review drift' "$t/log"
 assert_read_only "$HOME/.agentkit/scripts/doctor.sh" > "$t/log"
 assert_absent 'Branch drift|Revision drift|review drift' "$t/log"
 echo "PASS helper mode diagnostics/repair and source/installed doctor drift reporting"
+
+# Review P1-02: Baseline must stay tied to exact validated bytes before queuing
+# (managed block edit after load, managed asset edit after verification before prune,
+# and same-length source edit after load before record_plan_source).
+git checkout -q machine/pruned
+./install.sh --non-interactive > "$t/log"
+codex_file=$HOME/.codex/AGENTS.md
+printf 'first\n%s\n' "$(cat "$codex_file")" > "$t/codex-first"
+cp "$t/codex-first" "$codex_file"
+./install.sh --non-interactive > "$t/log"
+
+# P1-02a: Personal text edited from first -> other after load() and before queue().
+cp shared/rules/coding.md "$t/coding-orig"
+printf '\n# p1-02a trigger\n' >> shared/rules/coding.md
+rm -f "$t/p102a-hooked" "$t/shasum-in"
+cat > "$t/bin/shasum" <<'MOCK'
+#!/bin/bash
+cat > "$TMPDIR/shasum-in"
+if [[ ! -f $TMPDIR/p102a-hooked && $(head -n 1 "$TMPDIR/shasum-in") = '<!-- agentkit:start -->' ]]; then
+    sed '1s/^first$/other/' "$HOME/.codex/AGENTS.md" > "$TMPDIR/codex-other"
+    cp "$TMPDIR/codex-other" "$HOME/.codex/AGENTS.md"
+    : > "$TMPDIR/p102a-hooked"
+fi
+exec /usr/bin/shasum "$@" < "$TMPDIR/shasum-in"
+MOCK
+chmod +x "$t/bin/shasum"
+cp "$manifest" "$t/p102a-manifest"
+status=0
+./install.sh --non-interactive > "$t/log" 2>&1 || status=$?
+rm -f "$t/bin/shasum" "$t/shasum-in"
+[[ $status = 1 && -f $t/p102a-hooked ]]
+grep -Fq "Destination changed $codex_file" "$t/log"
+[[ $(head -n 1 "$codex_file") = other ]]
+cmp "$t/p102a-manifest" "$manifest"
+cp "$t/coding-orig" shared/rules/coding.md
+./install.sh --non-interactive > "$t/log"
+
+# P1-02b: Managed asset edited after ownership verification and before DELETE queuing during prune.
+mkdir -p skills/agentkit-handoff/assets
+printf 'old-asset\n' > skills/agentkit-handoff/assets/prune-me.txt
+./install.sh --non-interactive > "$t/log"
+rm -rf skills/agentkit-handoff/assets
+prune_target=$handoff_dest/assets/prune-me.txt
+rm -f "$t/p102b-hooked" "$t/p102b-count"
+export P102B_TARGET=$prune_target
+cat > "$t/bin/stat" <<'MOCK'
+#!/bin/bash
+if [[ ${!#} = "$P102B_TARGET" && ! -f $TMPDIR/p102b-hooked ]]; then
+    c=0
+    if [[ -f $TMPDIR/p102b-count ]]; then c=$(cat "$TMPDIR/p102b-count"); fi
+    c=$((c+1))
+    printf '%s\n' "$c" > "$TMPDIR/p102b-count"
+    /usr/bin/stat "$@" || exit $?
+    if [[ $c = 4 ]]; then
+        printf 'edited-before-delete\n' > "$P102B_TARGET"
+        : > "$TMPDIR/p102b-hooked"
+    fi
+    exit 0
+fi
+exec /usr/bin/stat "$@"
+MOCK
+chmod +x "$t/bin/stat"
+cp "$manifest" "$t/p102b-manifest"
+status=0
+./install.sh --non-interactive --allow-prune > "$t/log" 2>&1 || status=$?
+rm -f "$t/bin/stat" "$t/p102b-count"
+unset P102B_TARGET
+[[ $status = 1 && -f $t/p102b-hooked ]]
+grep -Fq "Destination changed $prune_target" "$t/log"
+[[ -f $prune_target && $(cat "$prune_target") = "edited-before-delete" ]]
+cmp "$t/p102b-manifest" "$manifest"
+printf 'old-asset\n' > "$prune_target"
+./install.sh --non-interactive --allow-prune > "$t/log"
+
+# P1-02c: Same-length source edit right after load() and before record_plan_source().
+printf '\ntoken-aaaa\n' >> shared/rules/coding.md
+rm -f "$t/p102c-hooked" "$t/p102c-count"
+export P102C_TARGET=$PWD/shared/rules/coding.md
+cat > "$t/bin/stat" <<'MOCK'
+#!/bin/bash
+if [[ ${!#} = "$P102C_TARGET" && ! -f $TMPDIR/p102c-hooked ]]; then
+    c=0
+    if [[ -f $TMPDIR/p102c-count ]]; then c=$(cat "$TMPDIR/p102c-count"); fi
+    c=$((c+1))
+    printf '%s\n' "$c" > "$TMPDIR/p102c-count"
+    /usr/bin/stat "$@" || exit $?
+    if [[ $c = 5 ]]; then
+        sed 's/token-aaaa/token-bbbb/' "$P102C_TARGET" > "$TMPDIR/coding-bbbb"
+        cp "$TMPDIR/coding-bbbb" "$P102C_TARGET"
+        : > "$TMPDIR/p102c-hooked"
+    fi
+    exit 0
+fi
+exec /usr/bin/stat "$@"
+MOCK
+chmod +x "$t/bin/stat"
+cp "$manifest" "$t/p102c-manifest"
+status=0
+./install.sh --non-interactive > "$t/log" 2>&1 || status=$?
+rm -f "$t/bin/stat" "$t/p102c-count" "$t/coding-bbbb"
+unset P102C_TARGET
+[[ $status = 1 && -f $t/p102c-hooked ]]
+grep -Fq "Stale plan: source changed $PWD/shared/rules/coding.md" "$t/log"
+assert_absent 'token-aaaa' "$HOME/.agentkit/shared/rules/coding.md"
+cmp "$t/p102c-manifest" "$manifest"
+cp "$t/coding-orig" shared/rules/coding.md
+echo "PASS P1-02 baseline bound to exact validated destination and source bytes before queuing"

@@ -114,8 +114,25 @@ reject_manifest_payload "$t/bad-payload"
 } > "$t/bad-payload"
 reject_manifest_payload "$t/bad-payload"
 
+# Review P2-03: Checksummed v4 manifest omitting scripts/handoff.sh must be rejected by all entry points.
+tail -n +2 "$t/v4-valid" | awk -F '\t' '$1!="scripts/handoff.sh"' > "$t/bad-payload"
+reject_manifest_payload "$t/bad-payload"
+snap=$(snapshot_state "$HOME")
+bad ./scripts/doctor.sh
+grep -q 'corrupt manifest' "$t/log"
+assert_state "$snap" "$HOME"
+
+# Compatibility: early v3 manifest genuinely lacking scripts/handoff.sh remains valid for doctor/uninstall/upgrade.
+mv "$b/scripts/handoff.sh" "$t/handoff-saved"
+tail -n +2 "$t/v4-valid" | awk 'BEGIN {FS=OFS="\t"} NR==1 {$1="v3"; print; next} $1!="scripts/handoff.sh" {NF=6; print}' > "$t/v3-no-helper"
+write_manifest "$t/v3-no-helper" "$m"
+assert_read_only "$b/scripts/doctor.sh" > "$t/log"
+grep -q '^Summary: .*0 failures' "$t/log"
+assert_read_only ./uninstall.sh --dry-run > "$t/log"
+mv "$t/handoff-saved" "$b/scripts/handoff.sh"
+
 cp "$t/v4-valid" "$m"
-echo "PASS v4 rejection of v1, unknown versions, bad columns, duplicates, invalid modes and paths"
+echo "PASS v4 rejection of v1, unknown versions, bad columns, duplicates, missing helper, invalid modes and paths"
 
 # 3. Binary-safe NUL-byte files, mode checks, installed doctor, manifest-only uninstall and rollback.
 mkdir -p "$dest/agentkit-handoff/assets" "$dest/agentkit-handoff/scripts"
@@ -398,3 +415,170 @@ assert_read_only "$b/scripts/doctor.sh" > "$t/log"
 ./install.sh --non-interactive > "$t/log"
 [[ -f $HOME/.gemini/AGENTS.md && -f $bdest/SKILL.md ]]
 echo "PASS single-CLI agy-only lifecycle (fresh install, no-op, dry-run, doctor, uninstall, reinstall)"
+
+# Restore codex mock for remaining review regression tests.
+ln -s /usr/bin/true "$t/bin/codex"
+./install.sh --non-interactive > "$t/log"
+
+# Review P1-01: Concurrent edit made during final staged cmp must survive and abort publication.
+p101_src=$PWD/$bdir/assets/my\ dir/icon\ v2.bin
+p101_dst=$bdest/assets/my\ dir/icon\ v2.bin
+cp "$p101_src" "$t/p101-old"
+printf 'PNG\x00NEW-STAGED-ASSET' > "$p101_src"
+rm -f "$t/p101-hooked"
+export P101_SRC=$p101_src P101_DST=$p101_dst
+cat > "$t/bin/cmp" <<'MOCK'
+#!/bin/bash
+if [[ ! -f $TMPDIR/p101-hooked && ${2:-} = "$P101_SRC" && ${3:-} = *"/.agentkit.tmp."* ]]; then
+    printf 'personal' > "$P101_DST"
+    : > "$TMPDIR/p101-hooked"
+fi
+exec /usr/bin/cmp "$@"
+MOCK
+chmod +x "$t/bin/cmp"
+cp "$m" "$t/p101-manifest"
+status=0
+./install.sh --non-interactive > "$t/log" 2>&1 || status=$?
+rm -f "$t/bin/cmp"
+unset P101_SRC P101_DST
+[[ $status = 1 && -f $t/p101-hooked ]]
+grep -Fq "Destination changed $p101_dst" "$t/log"
+[[ $(cat "$p101_dst") = personal ]]
+cmp "$t/p101-manifest" "$m"
+[[ ! -e $b/.lock && ! -L $b/.lock ]]
+cp "$t/p101-old" "$p101_src"
+cp "$t/p101-old" "$p101_dst"
+echo "PASS P1-01 edit during final staged cmp survives and aborts publication"
+
+# Review P1-03: Failed inventory read inside manifest_skill_extra_keys must not bypass prune authorization.
+printf 'old-to-prune\n' > "$bdir/assets/old"
+./install.sh --non-interactive > "$t/log"
+rm "$bdir/assets/old"
+rm -f "$t/p103-hooked"
+cat > "$t/bin/awk" <<'MOCK'
+#!/bin/bash
+if [[ ! -f $TMPDIR/p103-hooked && -n ${MANIFEST_SKILL_PREFIX:-} ]]; then
+    : > "$TMPDIR/p103-hooked"
+    exit 1
+fi
+exec /usr/bin/awk "$@"
+MOCK
+chmod +x "$t/bin/awk"
+snap=$(snapshot_state "$HOME" config)
+status=0
+./install.sh --non-interactive > "$t/log" 2>&1 || status=$?
+rm -f "$t/bin/awk"
+[[ $status = 1 && -f $t/p103-hooked ]]
+grep -Fq 'Cannot read manifest entries' "$t/log"
+assert_state "$snap" "$HOME" config
+[[ -f $bdest/assets/old ]]
+./install.sh --non-interactive --allow-prune > "$t/log"
+[[ ! -e $bdest/assets/old ]]
+echo "PASS P1-03 failed manifest inventory read fails closed without bypassing prune authorization"
+
+# Review P1-04: 240-character ASCII asset filename must stage and roll back cleanly on update and prune.
+long240=$(printf '%0240d' 0 | tr 0 a)
+long_src=$bdir/assets/$long240
+long_dst=$bdest/assets/$long240
+printf 'LONG240\x00ORIGINAL' > "$long_src"
+cp "$long_src" "$t/long240-orig"
+./install.sh --non-interactive > "$t/log"
+cmp "$t/long240-orig" "$long_dst"
+[[ $(stat -f %Lp "$long_dst") = 600 ]]
+# Rollback on update failure
+printf 'LONG240\x00UPDATED' > "$long_src"
+before=$(snapshot_state --rollback "$HOME" config)
+inject_publish_failure "$m"
+bad ./install.sh --non-interactive
+verify_publish_failure
+assert_absent 'File name too long|Rollback stopped' "$t/log"
+backup=$(sed -n 's/^.*Backup //p' "$t/log")
+assert_state "$before" --rollback --exclude-backup "$backup" "$HOME" config
+cmp "$t/long240-orig" "$long_dst"
+[[ $(stat -f %Lp "$long_dst") = 600 ]]
+assert_read_only "$b/scripts/doctor.sh" > "$t/log"
+grep -q '^Summary: .*0 failures' "$t/log"
+# Rollback on authorized prune failure
+rm "$long_src"
+before=$(snapshot_state --rollback "$HOME" config)
+inject_publish_failure "$m"
+bad ./install.sh --non-interactive --allow-prune
+verify_publish_failure
+assert_absent 'File name too long|Rollback stopped' "$t/log"
+backup=$(sed -n 's/^.*Backup //p' "$t/log")
+assert_state "$before" --rollback --exclude-backup "$backup" "$HOME" config
+cmp "$t/long240-orig" "$long_dst"
+[[ $(stat -f %Lp "$long_dst") = 600 ]]
+assert_read_only "$b/scripts/doctor.sh" > "$t/log"
+grep -q '^Summary: .*0 failures' "$t/log"
+./install.sh --non-interactive --allow-prune > "$t/log"
+[[ ! -e $long_dst ]]
+echo "PASS P1-04 240-character asset filename stages and rolls back cleanly with original bytes, mode and manifest"
+
+# Review P2-01: Literal backslash in asset filename (a\tb) across full lifecycle.
+bs_name='a\tb'
+bs_src=$bdir/assets/$bs_name
+bs_dst=$bdest/assets/$bs_name
+printf 'BACKSLASH\x00V1' > "$bs_src"
+./install.sh --non-interactive > "$t/log"
+cmp "$bs_src" "$bs_dst"
+[[ $(stat -f %Lp "$bs_dst") = 600 ]]
+steady=$(snapshot_state "$HOME" config)
+./install.sh --non-interactive > "$t/log"
+grep -q 'install changes: 0' "$t/log"
+assert_state "$steady" "$HOME" config
+assert_read_only ./scripts/doctor.sh > "$t/log"
+grep -q '^Summary: .*0 failures' "$t/log"
+assert_absent 'review drift' "$t/log"
+assert_read_only "$b/scripts/doctor.sh" > "$t/log"
+grep -q '^Summary: .*0 failures' "$t/log"
+assert_absent 'review drift' "$t/log"
+printf 'BACKSLASH\x00V2' > "$bs_src"
+./install.sh --non-interactive > "$t/log"
+cmp "$bs_src" "$bs_dst"
+./uninstall.sh > "$t/log"
+[[ ! -e $bs_dst ]]
+./install.sh --non-interactive > "$t/log"
+cmp "$bs_src" "$bs_dst"
+rm "$bs_src"
+bad ./install.sh --non-interactive
+grep -Fq 'Pruning not authorized' "$t/log"
+./install.sh --non-interactive --allow-prune > "$t/log"
+[[ ! -e $bs_dst ]]
+echo "PASS P2-01 literal backslash filename full lifecycle (install, no-op, doctors, update, uninstall, prune)"
+
+# Review P1-05: Large inventory (110 assets under four nested 190-character directories, >150 KB manifest)
+# covering fresh install, no-op reinstall, both doctors, uninstall dry-run and full uninstall without SIGPIPE.
+./uninstall.sh > "$t/log"
+ldir=skills/large-bundle
+d1=$(printf '%0190d' 1 | tr 0 d)
+d2=$(printf '%0190d' 2 | tr 0 d)
+d3=$(printf '%0190d' 3 | tr 0 d)
+d4=$(printf '%0190d' 4 | tr 0 d)
+deep=$ldir/assets/$d1/$d2/$d3/$d4
+mkdir -p "$deep"
+printf '%s\n' --- 'name: large-bundle' 'description: Large inventory bundle' --- 'Large bundle body.' > "$ldir/SKILL.md"
+for idx in $(seq -w 1 110); do
+    printf 'payload-%s\n' "$idx" > "$deep/asset-$idx"
+done
+printf 'large-bundle\n' > "$reg"
+./install.sh --non-interactive > "$t/log"
+manifest_bytes=$(stat -f %z "$m")
+[[ $manifest_bytes -gt 150000 ]]
+steady=$(snapshot_state "$HOME" config)
+./install.sh --non-interactive > "$t/log"
+grep -q 'install changes: 0' "$t/log"
+assert_absent 'Case collision|Broken pipe' "$t/log"
+assert_state "$steady" "$HOME" config
+assert_read_only ./scripts/doctor.sh > "$t/log"
+grep -q '^Summary: .*0 failures' "$t/log"
+assert_absent 'review drift|Broken pipe' "$t/log"
+assert_read_only "$b/scripts/doctor.sh" > "$t/log"
+grep -q '^Summary: .*0 failures' "$t/log"
+assert_absent 'review drift|Broken pipe' "$t/log"
+assert_read_only ./uninstall.sh --dry-run > "$t/log"
+grep -Fq "DELETE $dest/large-bundle/assets/$d1/$d2/$d3/$d4/asset-110" "$t/log"
+./uninstall.sh > "$t/log"
+[[ ! -e $dest/large-bundle/assets/$d1/$d2/$d3/$d4/asset-001 && ! -e $dest/large-bundle/assets/$d1/$d2/$d3/$d4/asset-110 ]]
+[[ ! -e $m ]]
+echo "PASS P1-05 large inventory (110 assets, $manifest_bytes-byte manifest): no-op, both doctors and uninstall"

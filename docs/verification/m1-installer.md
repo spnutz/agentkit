@@ -24,7 +24,9 @@ Recorded from read-only inspection on the verification host (no user `HOME` or l
 All automated checks run inside disposable `/private/tmp/agentkit*` directories with `env -i` and mock CLIs, leaving the host `HOME` untouched:
 
 ```bash
-bash -n install.sh uninstall.sh scripts/*.sh tests/helpers.bash tests/*.sh
+for file in install.sh uninstall.sh scripts/*.sh tests/helpers.bash tests/*.sh; do
+    /bin/bash -n "$file" || exit 1
+done
 ./tests/safety.sh
 ./tests/smoke.sh
 ./tests/interactive.sh
@@ -36,19 +38,19 @@ bash -n install.sh uninstall.sh scripts/*.sh tests/helpers.bash tests/*.sh
 
 | Verification area | Coverage & suites | Outcome |
 | --- | --- | --- |
-| Bash 3.2 syntax across all entry points, helpers, and tests | `bash -n install.sh uninstall.sh scripts/*.sh tests/helpers.bash tests/*.sh` | **PASS** |
+| Bash 3.2 syntax across all entry points, helpers, and tests | `for file in install.sh uninstall.sh scripts/*.sh tests/helpers.bash tests/*.sh; do /bin/bash -n "$file" \|\| exit 1; done` | **PASS** |
 | Fresh install, update, dry-run, cancellation, no-op, deselection, uninstall, reinstall (both CLIs) | `tests/smoke.sh`, `tests/interactive.sh`, `tests/bundle.sh` | **PASS** |
 | Single CLI (`codex` only with custom `CODEX_HOME` containing spaces; `agy` only) and missing CLIs | `tests/smoke.sh`, `tests/safety.sh`, `tests/bundle.sh` | **PASS** |
 | Read-only & no-op guarantees (exact bytes, inodes `%i`, modes `%Lp`, timestamps `%Fm`/`%Fc`, backup inventory) | `assert_read_only` / `snapshot_state` in `tests/safety.sh`, `tests/smoke.sh`, `tests/interactive.sh`, `tests/bundle.sh` | **PASS** |
 | Branch transition preview & `--allow-branch-switch` + `--allow-prune` independently and together | `tests/safety.sh`, `tests/interactive.sh` | **PASS** |
 | Discovery fail-closed (missing/unreadable/symlink `skills/`, malformed front matter, damaged installed source, menu integer bounds) | `tests/safety.sh`, `tests/interactive.sh` | **PASS** |
-| Pending rollback transactions (post-rename `stat`, post-rename `mv` error, post-delete `rm` error, manifest & registry errors, concurrent edits & recreation preserved) | `tests/safety.sh`, `tests/smoke.sh`, `tests/interactive.sh`, `tests/bundle.sh` | **PASS** |
-| Stale plan revalidation under `.lock` (registry, policy file, source, skills inventory, bundle inventory, manifest, Git branch/rev, destinations) & Git errors / detached & unborn HEAD | `tests/safety.sh`, `tests/interactive.sh` | **PASS** |
-| Deterministic C-locale ordering, historical order normalization, zero subsequent writes across modes, registry comments/blank lines/CRLF/retained order preservation | `tests/interactive.sh`, `tests/safety.sh` | **PASS** |
+| Pending rollback transactions (post-rename `stat`, post-rename `mv` error, post-delete `rm` error, manifest & registry errors, concurrent edits during final staged `cmp` & recreation preserved, 240-char asset filename staging & rollback) | `tests/safety.sh`, `tests/smoke.sh`, `tests/interactive.sh`, `tests/bundle.sh` | **PASS** |
+| Stale plan revalidation under `.lock` and pre-queue baseline binding (managed block edits after `load`, managed asset edits after ownership verification before prune, same-length source edits after `load`, registry, policy file, source, skills/bundle inventory, manifest, Git branch/rev, destinations) & Git errors / detached & unborn HEAD | `tests/safety.sh`, `tests/interactive.sh` | **PASS** |
+| Deterministic C-locale ordering, historical order normalization, zero subsequent writes across modes, registry comments/blank lines/CRLF/retained order preservation, registry render `sort` failure abort | `tests/interactive.sh`, `tests/safety.sh` | **PASS** |
 | Per-skill invocation policies (`config/skill-policies.conf`, `manual` default, `native` opt-in, protected `agentkit-handoff`/`agentkit-resume`, policy-only updates, conflicts, rollback, no-op) | `tests/smoke.sh`, `tests/handoff.sh`, `tests/safety.sh` | **PASS** |
-| Manifest v4 schema (7-column checksummed TSV, modes `0600`/`0700`/`-`, path validation, duplicate/v1/unknown rejection), v2 & v3 transactional migration + failed migration rollback | `tests/smoke.sh`, `tests/interactive.sh`, `tests/bundle.sh` | **PASS** |
+| Manifest v4 schema (7-column checksummed TSV, modes `0600`/`0700`/`-`, path validation, required `scripts/handoff.sh` record in v4 with v2/early-v3 compatibility, duplicate/v1/unknown rejection), v2 & v3 transactional migration + failed migration rollback | `tests/smoke.sh`, `tests/interactive.sh`, `tests/bundle.sh` | **PASS** |
 | Binary-safe NUL-byte operations (file-backed SHA-256, sibling staging, backup, mode restoration, rollback, manifest-only uninstall) | `tests/bundle.sh` | **PASS** |
-| Complete skill bundles (`SKILL.md`, recursive `scripts/`, `references/`, `assets/`, spaces, modes, publish/delete order, metadata/case/special-file/link rejections, prune-gated resource removal, unmanaged nested files, safe empty dir reuse, scripts never executed) | `tests/bundle.sh`, `tests/safety.sh` | **PASS** |
+| Complete skill bundles (`SKILL.md`, recursive `scripts/`, `references/`, `assets/`, spaces, literal backslashes `a\tb`, 240-char filenames, 110-asset ~192 KB large inventory without `SIGPIPE`, modes, publish/delete order, metadata/case/special-file/link rejections, single-read prune-gated resource removal with producer-failure fail-closed, unmanaged nested files, safe empty dir reuse, scripts never executed) | `tests/bundle.sh`, `tests/safety.sh` | **PASS** |
 | Source doctor (`./scripts/doctor.sh`) & installed doctor (`~/.agentkit/scripts/doctor.sh`), helper mode drift, branch/revision drift | `tests/safety.sh`, `tests/smoke.sh`, `tests/bundle.sh`, `tests/interactive.sh` | **PASS** |
 | Project handoff helper & rolling backups/recovery retained across uninstall/reinstall | `tests/handoff.sh` | **PASS** |
 
@@ -81,7 +83,7 @@ bash -n install.sh uninstall.sh scripts/*.sh tests/helpers.bash tests/*.sh
    ls -lt ~/.agentkit/backups/
    cat ~/.agentkit/backups/<timestamp.XXXXXX>/index.tsv
    ```
-   Each row maps `<id>\t<original-path>`. Compare the backed-up copy against the current file (and any sibling `*.rollback.XXXXXX` directory left after a conflict warning) before overwriting anything.
+   Each row maps `<id>\t<original-path>`. Compare the backed-up copy against the current file (and any sibling `.agentkit.rollback.XXXXXX` directory left after a conflict warning) before overwriting anything.
 3. **Preserve concurrent edits, then restore verified originals with permissions:**
    ```bash
    cp -p ~/.agentkit/backups/<timestamp.XXXXXX>/<id> <destination-path>

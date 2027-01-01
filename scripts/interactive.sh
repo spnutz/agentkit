@@ -27,7 +27,8 @@ EOF
 skill_description() {
     printf %s "$1" | awk '
         NR==1 {next}
-        /^---$/ {exit}
+        done {next}
+        /^---$/ {done=1; next}
         /^description: +/ {
             sub(/^description: +/, "")
             sub(/[[:space:]]+$/, "")
@@ -36,7 +37,7 @@ skill_description() {
                 $0 = substr($0, 2, length($0)-2)
             }
             print
-            exit
+            done=1
         }'
 }
 
@@ -49,6 +50,19 @@ same_skill_set() {
         [[ " $a " = *" $item "* ]] || return 1
     done
     return 0
+}
+
+validate_rendered_registry() {
+    local rendered=$1 expected=$2 name parsed=
+    while IFS= read -r name; do
+        name=${name%$'\r'}
+        [[ $name =~ ^[[:space:]]*(#.*)?$ ]] && continue
+        if [[ ! $name =~ $skill_pattern || ${#name} -gt $skill_limit || " $parsed " = *" $name "* ]]; then
+            return 1
+        fi
+        parsed="${parsed:+$parsed }$name"
+    done <<< "$rendered"
+    same_skill_set "$parsed" "$expected"
 }
 
 render_registry() {
@@ -85,7 +99,7 @@ render_registry() {
         fi
     done
     if [[ -n $added ]]; then
-        added=$(sort_words "$added")
+        added=$(sort_words "$added") || return 1
         if [[ -n $out && $out != *$'\n' ]]; then
             out+="$eol"
         fi
@@ -95,6 +109,7 @@ render_registry() {
     elif [[ -z $out ]]; then
         out="# One skill directory name per line. No skills enabled by default.$eol"
     fi
+    validate_rendered_registry "$out" "$skills" || return 1
     printf '%s.' "$out"
 }
 
