@@ -7,10 +7,11 @@ Usage: ./install.sh [OPTIONS]
 Install or update AgentKit instructions, helper scripts, and shared skills.
 
 Options:
-  --dry-run          Preview planned changes using current config/skills.conf without modifying files.
-  --non-interactive  Apply changes using current config/skills.conf without prompting.
-  --allow-prune      With --non-interactive, authorize removal of verified skills absent from both registry and checkout.
-  --help, -h         Show this help message and exit.
+  --dry-run              Preview planned changes using current config/skills.conf without modifying files.
+  --non-interactive      Apply changes using current config/skills.conf without prompting.
+  --allow-branch-switch  With --non-interactive, authorize changing the installed branch.
+  --allow-prune          With --non-interactive, authorize removal of verified skills absent from both registry and checkout.
+  --help, -h             Show this help message and exit.
 
 Default behavior:
   When run in an interactive terminal without --dry-run or --non-interactive,
@@ -26,7 +27,8 @@ EOF
 skill_description() {
     printf %s "$1" | awk '
         NR==1 {next}
-        /^---$/ {exit}
+        done {next}
+        /^---$/ {done=1; next}
         /^description: +/ {
             sub(/^description: +/, "")
             sub(/[[:space:]]+$/, "")
@@ -35,7 +37,7 @@ skill_description() {
                 $0 = substr($0, 2, length($0)-2)
             }
             print
-            exit
+            done=1
         }'
 }
 
@@ -50,16 +52,64 @@ same_skill_set() {
     return 0
 }
 
+validate_rendered_registry() {
+    local rendered=$1 expected=$2 name parsed=
+    while IFS= read -r name; do
+        name=${name%$'\r'}
+        [[ $name =~ ^[[:space:]]*(#.*)?$ ]] && continue
+        if [[ ! $name =~ $skill_pattern || ${#name} -gt $skill_limit || " $parsed " = *" $name "* ]]; then
+            return 1
+        fi
+        parsed="${parsed:+$parsed }$name"
+    done <<< "$rendered"
+    same_skill_set "$parsed" "$expected"
+}
+
 render_registry() {
-    local skills=$1 item out
-    if [[ -z $skills ]]; then
-        out='# One skill directory name per line. No skills enabled by default.'$'\n'
-    else
-        out='# One skill directory name per line.'$'\n'
-        for item in $skills; do
-            out+="$item"$'\n'
+    local skills=$1 original=${2-} eol=$'\n' line trimmed emitted= out= item added= rest has_nl
+    if [[ $original = *$'\r\n'* ]]; then
+        eol=$'\r\n'
+    fi
+    if [[ -n $original ]]; then
+        rest=$original
+        while [[ -n $rest ]]; do
+            if [[ $rest = *$'\n'* ]]; then
+                line=${rest%%$'\n'*}
+                rest=${rest#*$'\n'}
+                has_nl=1
+            else
+                line=$rest
+                rest=
+                has_nl=0
+            fi
+            trimmed=${line%$'\r'}
+            if [[ $trimmed =~ ^[[:space:]]*(#.*)?$ ]]; then
+                out+="$line"
+                if [[ $has_nl = 1 ]]; then out+=$'\n'; fi
+            elif [[ " $skills " = *" $trimmed "* ]]; then
+                out+="$line"
+                if [[ $has_nl = 1 ]]; then out+=$'\n'; fi
+                emitted="${emitted:+$emitted }$trimmed"
+            fi
         done
     fi
+    for item in $skills; do
+        if [[ " $emitted " != *" $item "* ]]; then
+            added="${added:+$added }$item"
+        fi
+    done
+    if [[ -n $added ]]; then
+        added=$(sort_words "$added") || return 1
+        if [[ -n $out && $out != *$'\n' ]]; then
+            out+="$eol"
+        fi
+        for item in $added; do
+            out+="$item$eol"
+        done
+    elif [[ -z $out ]]; then
+        out="# One skill directory name per line. No skills enabled by default.$eol"
+    fi
+    validate_rendered_registry "$out" "$skills" || return 1
     printf '%s.' "$out"
 }
 
@@ -123,11 +173,13 @@ print_skill_menu() {
     else
         local header=${previous%%$'\n'*}
         local ver=${header%%$'\t'*}
+        local count_installed=0
+        for name in $installed_skills; do count_installed=$((count_installed+1)); done
         if [[ $ver = v2 ]]; then
-            manifest_summary="v2 (upgrade to v3)"
+            manifest_summary="v2 (upgrade to v4)"
+        elif [[ $ver = v3 ]]; then
+            manifest_summary="v3 ($count_installed installed skills; upgrade to v4)"
         else
-            local count_installed=0
-            for name in $installed_skills; do count_installed=$((count_installed+1)); done
             manifest_summary="$ver ($count_installed installed skills)"
         fi
     fi
@@ -140,6 +192,9 @@ print_skill_menu() {
     printf '\nAgentKit Installer\n'
     printf -- '-----------------------------\n\n'
     printf 'Branch: %s\n' "$branch"
+    if [[ ${branch_switched:-0} = 1 ]]; then
+        printf 'Installed branch: %s -> proposed: %s\n' "$installed_branch" "$branch"
+    fi
     printf 'Installed manifest: %s\n' "$manifest_summary"
     printf 'Active CLIs: %s\n\n' "$cli_summary"
 
@@ -280,6 +335,10 @@ confirm_install_plan() {
     printf '\nInstallation Plan Summary\n'
     printf -- '-----------------------------\n'
     printf 'Planned file changes: %d\n' "$n"
+    if [[ ${branch_switched:-0} = 1 ]]; then
+        printf 'Installed branch: %s\n' "$installed_branch"
+        printf 'Proposed branch: %s\n' "$branch"
+    fi
     if [[ -n ${skills_to_install:-} ]]; then
         printf 'Skills to install: %s\n' "$skills_to_install"
     fi
@@ -289,9 +348,27 @@ confirm_install_plan() {
     if [[ ${registry_changed:-0} = 1 ]]; then
         printf 'Skill registry: config/skills.conf will be updated\n'
     fi
-    if [[ -n ${prune_candidates:-} ]]; then
-        printf 'Installed skills absent from this checkout: %s\n' "$prune_candidates"
-        confirm_yes 'Prune these managed skills?' || return 1
+    if [[ ${branch_switched:-0} = 1 ]]; then
+        confirm_yes "Switch installed branch from $installed_branch to $branch?" || return 1
+    fi
+    if [[ -n ${prune_candidates:-} || ${prune_resource_count:-0} -gt 0 ]]; then
+        if [[ -n ${prune_candidates:-} ]]; then
+            printf 'Installed skills absent from this checkout: %s\n' "$prune_candidates"
+        fi
+        if (( ${prune_resource_count:-0} > 0 )); then
+            printf 'Previously managed bundle resources missing from checkout:\n'
+            local pr_idx
+            for ((pr_idx=0; pr_idx<prune_resource_count; pr_idx++)); do
+                printf '  %s\n' "${prune_resources[pr_idx]}"
+            done
+        fi
+        if [[ -n ${prune_candidates:-} && ${prune_resource_count:-0} -gt 0 ]]; then
+            confirm_yes 'Prune these managed skills and resources?' || return 1
+        elif [[ -n ${prune_candidates:-} ]]; then
+            confirm_yes 'Prune these managed skills?' || return 1
+        else
+            confirm_yes 'Prune these managed resources?' || return 1
+        fi
     fi
     confirm_yes 'Apply these changes?'
 }

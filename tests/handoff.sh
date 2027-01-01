@@ -26,7 +26,20 @@ helper=$HOME/.agentkit/scripts/handoff.sh
 for skill in agentkit-handoff agentkit-resume; do
     cmp "skills/$skill/SKILL.md" "$HOME/.agents/skills/$skill/SKILL.md"
     grep -qx '  allow_implicit_invocation: false' "$HOME/.agents/skills/$skill/agents/openai.yaml"
+    grep -qi 'explicit invocation' "$HOME/.agents/skills/$skill/SKILL.md"
 done
+# Protected handoff and resume skills cannot opt into native invocation.
+cp config/skill-policies.conf "$fixture/pol-orig"
+for protected in agentkit-handoff agentkit-resume; do
+    printf '%s native\n' "$protected" > config/skill-policies.conf
+    if ./install.sh --non-interactive > "$fixture/pol-log" 2>&1; then
+        echo "Expected protected skill policy rejection for $protected" >&2
+        exit 1
+    fi
+    grep -Fq "Protected skill $protected must use manual invocation policy" "$fixture/pol-log"
+    grep -qx '  allow_implicit_invocation: false' "$HOME/.agents/skills/$protected/agents/openai.yaml"
+done
+cp "$fixture/pol-orig" config/skill-policies.conf
 
 status_is() {
     local expected=$1 status=0

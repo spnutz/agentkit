@@ -60,7 +60,7 @@ assert_absent '^(WRITE|CREATE|UPDATE|DELETE) ' "$t/log"
 echo "PASS fresh, spaces, repeat, dry runs, doctor"
 # Build a v2 fixture from before the handoff helper was managed.
 rm "$b/scripts/handoff.sh"
-tail -n +2 "$m" | awk 'BEGIN {FS=OFS="\t"} NR==1 {$1="v2"; NF=4} $1!="scripts/handoff.sh" {print}' > "$t/payload"
+tail -n +2 "$m" | awk 'BEGIN {FS=OFS="\t"} NR==1 {$1="v2"; NF=4; print; next} $1!="scripts/handoff.sh" {NF=6; print}' > "$t/payload"
 write_manifest "$t/payload" "$m"
 cp "$m" "$t/v2"
 dest=$HOME/.agents/skills
@@ -86,7 +86,7 @@ if grep -q "^$FAIL_HASH" "$TMPDIR/hash-input"; then exit 1; fi
 exec /usr/bin/shasum "$@" < "$TMPDIR/hash-input"
 MOCK
 chmod +x "$t/bin/shasum"
-for stage in policy: v3; do
+for stage in policy: v4; do
     bad env FAIL_HASH="$stage" ./install.sh --non-interactive
     grep -q 'Cannot hash' "$t/log"
 done
@@ -103,7 +103,7 @@ fail_manifest_write "$m"
 cmp "$m" "$t/v2"
 [[ ! -e $dest/alpha/SKILL.md && ! -e $dest/beta/agents/openai.yaml ]]
 i
-grep -q '^v3' "$m"
+grep -q '^v4' "$m"
 printf 'policy:\n  allow_implicit_invocation: false\n' > "$t/expected-policy"
 cmp "$t/expected-policy" "$dest/alpha/agents/openai.yaml"
 cmp skills/alpha/SKILL.md "$dest/alpha/SKILL.md"
@@ -112,16 +112,25 @@ i
 assert_state "$steady" "$HOME" config
 grep -q 'install changes: 0' "$t/log"
 assert_read_only "$b/scripts/doctor.sh" > "$t/log"
-cp "$m" "$t/v3"
+cp "$m" "$t/v4"
 for mutation in '$d' 's|^skills/beta/agents/|skills/gamma/agents/|' '2s/2$/1/'; do
-    sed "1d;$mutation" "$t/v3" > "$t/payload"
+    sed "1d;$mutation" "$t/v4" > "$t/payload"
     write_manifest "$t/payload" "$m"
     bad ./uninstall.sh
     grep -q 'corrupt manifest' "$t/log"
     [[ -f $dest/beta/SKILL.md ]]
 done
-cp "$t/v3" "$m"
-echo "PASS skill upgrade, rollback, repeat and installed doctor"
+cp "$t/v4" "$m"
+# Also test historical v3 -> v4 transactional upgrade and rollback on failure.
+tail -n +2 "$t/v4" | awk 'BEGIN {FS=OFS="\t"} NR==1 {$1="v3"; print; next} {NF=6; print}' > "$t/v3-payload"
+write_manifest "$t/v3-payload" "$m"
+cp "$m" "$t/v3"
+fail_manifest_write "$m"
+cmp "$m" "$t/v3"
+i
+grep -q '^v4' "$m"
+cp "$m" "$t/v4"
+echo "PASS skill upgrade (v2/v3 -> v4), rollback, repeat and installed doctor"
 runtime=$(snapshot_state "$HOME")
 for invalid in '../escape' '$(touch BAD)' 'alpha alpha' $'alpha\nalpha' 'a--b' 'Alpha' missing; do
     echo "$invalid" > "$reg"
@@ -190,9 +199,24 @@ awk '/^DELETE .*\/beta\/agents\/openai.yaml$/ {policy=NR}
      END {exit !(doc && policy>doc)}' "$t/log"
 grep -q "^UPDATE $dest/alpha/SKILL.md" "$t/log"
 fail_manifest_write "$dest/alpha/SKILL.md" "$dest/beta/SKILL.md" "$dest/beta/agents/openai.yaml" "$m"
-cmp "$m" "$t/v3"
+cmp "$m" "$t/v4"
 cmp "$dest/beta/SKILL.md" skills/beta/SKILL.md
 cmp "$dest/beta/agents/openai.yaml" "$t/expected-policy"
+# Also inject post-rename stat failure on manifest and post-delete failure on beta doc.
+before=$(snapshot_state --rollback "$HOME" "$r/config")
+inject_post_rename_stat_failure "$m"
+bad ./install.sh --non-interactive
+verify_publish_failure
+backup=$(sed -n 's/^.*Backup //p' "$t/log")
+verify_backup "$backup" "$dest/alpha/SKILL.md" "$dest/beta/SKILL.md" "$dest/beta/agents/openai.yaml" "$m"
+assert_state "$before" --rollback --exclude-backup "$backup" "$HOME" "$r/config"
+before=$(snapshot_state --rollback "$HOME" "$r/config")
+inject_post_delete_failure "$dest/beta/SKILL.md"
+bad ./install.sh --non-interactive
+verify_publish_failure
+backup=$(sed -n 's/^.*Backup //p' "$t/log")
+verify_backup "$backup" "$dest/alpha/SKILL.md" "$dest/beta/SKILL.md" "$dest/beta/agents/openai.yaml" "$m"
+assert_state "$before" --rollback --exclude-backup "$backup" "$HOME" "$r/config"
 assert_read_only "$b/scripts/doctor.sh" > "$t/log"
 i
 [[ ! -e $dest/beta/SKILL.md && ! -e $dest/beta/agents/openai.yaml ]]
@@ -213,6 +237,70 @@ bad ./install.sh --non-interactive
 rm "$dest/beta/agents/.personal"
 i
 cmp skills/beta/SKILL.md "$dest/beta/SKILL.md"
+# PR 6: Per-skill invocation policies (defaults, mixed, policy-only update,
+# rollback, no-op, duplicates, invalid values, protected skills, conflicts).
+pol_conf=config/skill-policies.conf
+printf 'policy:\n  allow_implicit_invocation: false\n' > "$t/manual-policy"
+printf 'policy:\n  allow_implicit_invocation: true\n' > "$t/native-policy"
+# Absent policy file defaults all skills to manual.
+cmp "$t/manual-policy" "$dest/alpha/agents/openai.yaml"
+cmp "$t/manual-policy" "$dest/beta/agents/openai.yaml"
+# Mixed policies: alpha manual (explicit), beta native.
+printf '# mixed policies\r\nalpha manual\r\nbeta native\r\n' > "$pol_conf"
+assert_read_only i --dry-run
+grep -Fqx "UNCHANGED $dest/alpha/agents/openai.yaml" "$t/log"
+grep -Fqx "UNCHANGED $dest/beta/SKILL.md" "$t/log"
+grep -Fqx "UPDATE $dest/beta/agents/openai.yaml" "$t/log"
+i
+cmp "$t/manual-policy" "$dest/alpha/agents/openai.yaml"
+cmp "$t/native-policy" "$dest/beta/agents/openai.yaml"
+# Repeat install with unchanged mixed policies is a strict no-op.
+pol_steady=$(snapshot_state "$HOME" config)
+i
+grep -q 'install changes: 0' "$t/log"
+assert_state "$pol_steady" "$HOME" config
+# Policy-only update (native -> manual) rollback restores native policy.
+printf 'alpha manual\nbeta manual\n' > "$pol_conf"
+before=$(snapshot_state --rollback "$HOME" "$r/config")
+inject_publish_failure "$m"
+bad ./install.sh --non-interactive
+verify_publish_failure
+backup=$(sed -n 's/^.*Backup //p' "$t/log")
+verify_backup "$backup" "$dest/beta/agents/openai.yaml" "$m"
+assert_state "$before" --rollback --exclude-backup "$backup" "$HOME" "$r/config"
+cmp "$t/native-policy" "$dest/beta/agents/openai.yaml"
+# Conflict on installed native policy blocks install, doctor and uninstall.
+cp "$dest/beta/agents/openai.yaml" "$t/beta-pol-save"
+echo "edited: true" >> "$dest/beta/agents/openai.yaml"
+bad ./install.sh --non-interactive
+assert_read_only bad "$b/scripts/doctor.sh"
+bad ./uninstall.sh
+cp "$t/beta-pol-save" "$dest/beta/agents/openai.yaml"
+# Apply policy-only update cleanly (beta -> manual).
+i
+grep -Fqx "UNCHANGED $dest/beta/SKILL.md" "$t/log"
+grep -Fqx "UPDATE $dest/beta/agents/openai.yaml" "$t/log"
+cmp "$t/manual-policy" "$dest/beta/agents/openai.yaml"
+# Invalid entries, duplicates, protected skills and symlinks fail closed.
+pol_guard=$(snapshot_state "$HOME")
+for bad_pol in \
+    $'alpha manual\nalpha native' \
+    $'alpha auto' \
+    $'alpha' \
+    $'alpha manual extra' \
+    $'BadName manual' \
+    $'agentkit-handoff native' \
+    $'agentkit-resume native'; do
+    printf '%s\n' "$bad_pol" > "$pol_conf"
+    bad ./install.sh --non-interactive
+    assert_state "$pol_guard" "$HOME"
+done
+mv "$pol_conf" "$t/pol-save"
+ln -s "$t/pol-save" "$pol_conf"
+bad ./install.sh --non-interactive
+assert_state "$pol_guard" "$HOME"
+rm "$pol_conf"
+echo "PASS per-skill invocation policies, updates, validation, conflicts, rollback and no-op"
 rm "$reg"
 assert_read_only "$b/scripts/doctor.sh" > "$t/log"
 assert_read_only bad ./scripts/doctor.sh

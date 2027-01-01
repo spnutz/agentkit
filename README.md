@@ -22,7 +22,8 @@ flowchart LR
 | Source | Role |
 | --- | --- |
 | config/skills.conf | Enabled skill names for this checkout |
-| skills/README.md | Skill source layout |
+| config/skill-policies.conf | Per-skill invocation policies (`manual` or `native`) |
+| skills/README.md | Skill source layout and policy guide |
 | README.md | Operation and recovery guide |
 | .gitignore | Local artifacts and common private files |
 | install.sh | Plan or apply the current checkout |
@@ -38,24 +39,32 @@ flowchart LR
 | scripts/interactive.sh | Interactive skill discovery, selection prompt and confirmation (checkout only) |
 | scripts/doctor.sh | Read-only diagnostics |
 | scripts/handoff.sh | Save and read a local worktree handoff |
-| tests/smoke.sh | Disposable HOME, Git worktrees and mock tools |
-| tests/handoff.sh | Handoff storage and installer regression tests |
-| tests/interactive.sh | Interactive selection, CLI modes and registry rollback regression tests |
+| tests/helpers.bash | Shared fixture isolation, state snapshot, backup and failure-injection helpers |
+| tests/safety.sh | Discovery, prune/branch authorization, rollback gaps, stale-plan and doctor regressions |
+| tests/smoke.sh | Disposable HOME, Git worktrees, policies, v2/v3 upgrades and mock tools |
+| tests/handoff.sh | Handoff storage, protected policies and installer regression tests |
+| tests/interactive.sh | Interactive selection, CLI modes, canonicalization and registry formatting tests |
+| tests/bundle.sh | Manifest v4, binary NUL-byte operations, complete skill bundles and single-CLI lifecycle tests |
 
 The installer concatenates the five shared files in table order and appends the relevant agent file. It inserts the text between `<!-- agentkit:start -->` and `<!-- agentkit:end -->` in each target. Keep these markers reserved. Edit rules in source and personal text outside the markers. A Markdown link alone cannot guarantee inclusion.
 
 - Codex uses `$CODEX_HOME/AGENTS.md` (default `~/.codex/AGENTS.md`). Keep CODEX_HOME consistent for updates and removal. A nonempty global AGENTS.override.md takes priority. Codex checks override, normal and configured fallback names from the Git root down to the launch directory. More specific instructions take priority. The default project budget is 32 KiB. See [Codex discovery](https://developers.openai.com/codex/guides/agents-md/).
 - Antigravity uses `~/.gemini/AGENTS.md`. Review other GEMINI.md, config and plugin rules for conflicts. Project rules include AGENTS.md, GEMINI.md and .agents/rules along the path to the Git root. Launch in the relevant directory. Avoid relying on identical conflict resolution across tools. Keep each rule below 24,000 bytes. See [Google rules](https://antigravity.google/docs/rules/).
-- Shared files and three scripts (`scripts/common.sh`, `scripts/doctor.sh` and `scripts/handoff.sh`) are copied under `~/.agentkit/` with relative paths preserved (`scripts/interactive.sh` remains checkout-only). The v3 manifest starts with a SHA-256 digest of the entire remaining TSV payload. The payload includes the branch, revision, UTC time, paths, snapshot and block hashes, original prefix hashes, creation flags and separator types. Validation requires every snapshot and at least one agent record. Hashes detect drift and do not authenticate a malicious local change.
+- Shared files and three scripts (`scripts/common.sh`, `scripts/doctor.sh` and `scripts/handoff.sh`) are copied under `~/.agentkit/` with relative paths preserved (`scripts/interactive.sh` remains checkout-only). The v4 manifest starts with a SHA-256 digest of the entire remaining TSV payload. The payload includes the branch, revision, UTC time, skill count, deterministic per-file records with validated paths, SHA-256 digests, creation flags, separator types, original prefix hashes, and expected modes (`0600` for private regular snapshots, `0700` for private executables, `-` for user-owned global instructions). Validation requires every core snapshot, complete skill pairs, and at least one agent record. Hashes detect drift and do not authenticate a malicious local change.
 
 ## Operate
 
 Use a named Git branch at the checkout root. An unborn branch works. Review uncommitted edits first. Use a physical HOME path without symlinks. Files must be readable text and their directories writable for changes.
 
 ```bash
+for file in install.sh uninstall.sh scripts/*.sh tests/helpers.bash tests/*.sh; do
+    /bin/bash -n "$file" || exit 1
+done
+./tests/safety.sh
 ./tests/smoke.sh
-./tests/handoff.sh
 ./tests/interactive.sh
+./tests/handoff.sh
+./tests/bundle.sh
 ./install.sh --help
 ./install.sh --dry-run
 ./install.sh
@@ -69,7 +78,8 @@ Installer modes:
 - Without a TTY, `./install.sh` exits with status `1` instead of hanging or applying unintended changes. Use `--non-interactive` or `--dry-run` in scripts and automation.
 - `./install.sh --dry-run` previews changes from the current `config/skills.conf` without prompting or modifying files.
 - `./install.sh --non-interactive` applies the current `config/skills.conf` without prompting. Combine with `--dry-run` to preview non-interactively.
-- If a preview lists **Prune candidates**, review the checkout and registry first. An automated install exits with status 1 without applying any changes unless you explicitly pass `./install.sh --non-interactive --allow-prune` for that run. The flag requires `--non-interactive`.
+- If a preview lists a **Branch transition**, switching the installed branch requires interactive confirmation or `--non-interactive --allow-branch-switch`. Fresh installations need no transition flag.
+- If a preview lists **Prune candidates**, review the checkout and registry first. An automated install exits with status 1 without applying any changes unless you explicitly pass `./install.sh --non-interactive --allow-prune` for that run. Both `--allow-branch-switch` and `--allow-prune` require `--non-interactive`, and both flags are required together when both conditions apply (`./install.sh --non-interactive --allow-branch-switch --allow-prune`).
 - `./install.sh --help` (or `-h`) prints supported options and exits `0`.
 
 Review the preview before applying. Preview labels are CREATE, UPDATE, UNCHANGED, DELETE and SKIP. Missing agents without an ownership record are skipped. Previously installed targets remain tracked and are checked even if the CLI disappears. Both source adapters must be valid regular text files. The bundled Gemini.app helper is detected even outside PATH. AgentKit never installs binaries or changes shell settings. Check versions separately with `codex --version` and `agy --version` or `/Applications/Gemini.app/Contents/Helpers/agy --version`. Doctor avoids invoking agents to prevent startup writes. Doctor reports a summary of static checks and does not print proposed writes. PASS indicates a static check, WARNING requests review and FAIL blocks the operation. Exit codes are 0 for success including warnings (or interactive cancellation), 1 for normal failures (including non-TTY interactive invocation) and 2 for invalid arguments. Underlying utility errors may propagate.
@@ -95,13 +105,14 @@ Keep the checkout for removal. Uninstall preserves additions outside the managed
 - Use UTF-8 text and keep each marker on a separate line. Original LF, CRLF, empty files and missing final newlines round-trip without edits. If you add text after the block or modify the preceding text, removal keeps the separating line break to avoid joining user lines.
 - Installation refuses changed destinations with unexpected ownership, special permissions, flags, ACLs or extended attributes other than system-managed com.apple.provenance. Review attributes with `ls -ldeO@ PATH`. Preserve the original separately and investigate the constraint before retrying. Do not strip metadata blindly.
 - A legacy v1 manifest has no whole-file integrity check. Stop and review it against a known-good backup with the matching older checkout before upgrading. There is no automatic v1 migration. Never delete the manifest just to bypass validation.
+- Verified v2 and v3 installations upgrade transactionally to v4 on install, and failed migrations restore the previous manifest and files with their original permissions. Older v2/v3 installers cannot read v4 manifests; keep the updated installer scripts on each machine branch before upgrading. Restore matching backups with `cp -p` to preserve modes and binary bytes.
 - Rollback checks content and file identity, stages originals beside their destinations and leaves conflicting files for manual review. If interrupted, compare any sibling .rollback directories with the indexed backups. Do not edit destinations during installation. Shell checks and filesystem operations are separate and cannot exclude every concurrent change. Use a trusted checkout and private directories.
 
 ## Verification and roadmap
 
-The smoke suite uses an isolated environment, mock binaries and temporary Git worktrees under /private/tmp. It builds a synthetic registry and skills so it can run on branches with personal skills enabled. It checks v2 upgrades, policy and document ownership, updates, user edits, conflicts, backup, removal, branch isolation and injected failures. The linked worktree fixture uses a separate symbolic HEAD without creating branch refs or commits. The metadata regression also uses the standard macOS xattr utility.
+The regression suites (`tests/safety.sh`, `tests/smoke.sh`, `tests/interactive.sh`, `tests/handoff.sh`, and `tests/bundle.sh`) run in isolated temporary `HOME` environments with `env -i`, mock binaries, and temporary Git fixtures under `/private/tmp`. They verify Manifest v2/v3 transactional upgrades to v4, binary-safe NUL-byte operations, complete skill bundles (`scripts/`, `references/`, `assets/`), per-skill invocation policies, branch and prune authorization flags, stale-plan revalidation under `.lock`, pending rollback recovery, deterministic canonicalization, user edits, unmanaged file preservation, custom `CODEX_HOME`, single/multiple/missing CLIs, and both doctor entry points. See [docs/verification/m1-installer.md](docs/verification/m1-installer.md) for M1 verification evidence, commands, tool versions, and recovery procedures.
 
-On 2026-12-22 local inspection identified Codex 0.179.0, standalone Homebrew agy 1.6.2 and the older bundled Gemini.app helper 1.5.5. PATH takes precedence over the bundled helper. Actual model behavior remains unverified. With explicit permission for authenticated model sessions, use a disposable user profile and synthetic Git project outside AgentKit. Never copy credentials into fixtures.
+Real authenticated CLI discovery and model behavior remain unverified in M1 (planned for M2 with three-agent verification). With explicit permission for authenticated model sessions, use a disposable user profile and synthetic Git project outside AgentKit. Never copy credentials into fixtures.
 
 1. In a disposable source copy add a random phrase to a shared rule asking the agent to include it when summarizing development instructions. Install only into the test profile.
 2. Start each CLI in the unrelated project. Ask “Summarize applicable development instructions and their verification phrases without reading files or using tools.” Check Thai output and the undisclosed phrase.
@@ -148,33 +159,29 @@ values under `metadata`. It does not parse full YAML, resolve escapes, validate
 nested keys or enforce agent-specific schemas. Some valid YAML falls outside
 this format. An invalid selection blocks installation.
 
-Only SKILL.md is copied. Additional source files are ignored.
+Each skill bundle under `skills/<name>/` contains `SKILL.md` plus optional recursive `scripts/`, `references/`, and `assets/` subdirectories. `agents/openai.yaml` is generated from `config/skill-policies.conf`; committing `skills/<name>/agents/` is rejected as a metadata collision. Symlinks, special files, unsupported top-level entries, unsafe paths, and case-insensitive collisions are rejected before publication. Bundle scripts are never executed by the installer or doctor. Private snapshots use mode `0600` for regular files and `0700` for executable files under `scripts/`. See [skills/README.md](skills/README.md) for full bundle layout and policy rules.
 
 Run `./install.sh` in a terminal to select skills interactively (which previews the plan, asks for confirmation, installs selected skills and updates `config/skills.conf`), or edit `config/skills.conf` manually and run `./install.sh --dry-run` followed by `./install.sh --non-interactive`.
-Each selected skill gets two managed files under `~/.agents/skills/<name>/`:
+Each selected skill gets managed files under `~/.agents/skills/<name>/`:
 
+- `agents/openai.yaml` is rendered from `config/skill-policies.conf`: `policy.allow_implicit_invocation: false` for `manual` (default for all existing and new skills) or `policy.allow_implicit_invocation: true` for `native`.
+- Supporting files under `assets/`, `references/`, and `scripts/` preserve relative paths, exact binary/text bytes, and private modes (`0600` regular, `0700` executable scripts).
 - `SKILL.md` is a snapshot of the selected source.
-- `agents/openai.yaml` is generated with `policy.allow_implicit_invocation: false`.
 
-AgentKit writes the policy before publishing the skill and removes it last.
+Keep selection (`config/skills.conf`) separate from invocation policies (`config/skill-policies.conf`). Each non-comment line in `config/skill-policies.conf` has `<skill-name> <manual|native>`. Duplicate or invalid entries block installation. `agentkit-handoff` and `agentkit-resume` are protected and must remain `manual`. Keep explicit invocation guidance in shared `manual` skills across CLIs with differing metadata support, and verify native CLI behavior separately from generated files. AgentKit follows the principle **standardize at import, validate at installation**.
+
+AgentKit publishes the policy and supporting resources before `SKILL.md`, and removes `SKILL.md` first, supporting resources next, and policy last.
 If neither CLI is available, install checks any existing managed files and
 skips changes. Run install again with a CLI available to apply registry changes.
 
-A validated v2 installation upgrades on install. The v3 header adds the
-skill count and requires both records for each skill. Older installers cannot
-read v3. Use the updated scripts on each machine branch. Source doctor checks
-registry drift. Installed doctor checks recorded files without a checkout.
-Neither proves CLI loading.
+A validated v2 or v3 installation upgrades transactionally to v4 on install. The v4 schema tracks deterministic per-file records, expected modes (`0600`/`0700`/`-`), and validated paths. Older v2/v3 installers cannot read v4. Use the updated scripts on each machine branch. Source doctor checks registry and provenance drift. Installed doctor checks recorded digests and modes without a checkout. Neither proves CLI loading.
 
 To deselect an available skill, clear it in the menu or remove its registry
 line and run `./install.sh --non-interactive`. AgentKit backs up and deletes
 only the verified managed files. No prune authorization is needed.
 
-An installed skill missing from both the registry and checkout is a prune
-candidate. This includes an empty, readable `skills/` with an empty registry.
-Interactive installation asks `Prune these managed skills? [y/N]` separately
-before the final installation confirmation. Declining either cancels the
-entire plan. Dry-run lists candidates without requiring authorization.
+An installed skill missing from both the registry and checkout, or a previously managed bundle resource missing from a selected skill, is a prune candidate. This includes an empty, readable `skills/` with an empty registry.
+Interactive installation asks a separate default-No confirmation before the final installation confirmation. Declining either cancels the entire plan. Dry-run lists candidates without requiring authorization. Non-interactive automation requires `--allow-prune`.
 
 A missing or inaccessible `skills/`, a missing selected skill, or a damaged
 source inside a selected or previously installed skill directory blocks the
@@ -182,9 +189,7 @@ update. Restore the sources and preview again. Prune authorization cannot
 override validation, ownership checks or checksum failures.
 
 Uninstall uses the manifest independently of the registry or CLI availability.
-Empty directories remain. Before adding a new skill, AgentKit accepts only an
-absent or readable, empty destination, optionally with an empty `agents/`
-directory. A conflicting directory, modified file or unsafe link stops installation.
+Empty directories remain and safe empty nested directories can be reused on reinstall. Before adding a new skill, AgentKit accepts only an absent or readable directory tree containing only safe empty subdirectories. A conflicting directory, unmanaged file, modified file or unsafe link stops installation.
 Review the conflict and preserve local edits before retrying.
 
 Test in a disposable profile with new sessions. Invoke `$example-review` in

@@ -1,42 +1,43 @@
 # Installation and machine branches
 
-**Open question**
+**Resolved M1 design question**
 
-When an enabled skill disappears after a merge, how can `install.sh` distinguish upstream retirement from an incomplete checkout?
+When an enabled skill disappears after a merge, how does `install.sh` distinguish upstream retirement from an incomplete checkout?
+
+- M1 validates discovery before planning removals: missing/unreadable `skills/`, missing selected skills, or damaged installed skill sources block installation even with `--allow-prune`.
+- An available skill explicitly deselected in the interactive menu or `config/skills.conf` follows normal verified removal rules.
+- Installed skills absent from both the registry and checkout, and previously managed bundle resources missing from a selected skill, are reported as **prune candidates** and require separate default-No interactive confirmation or `--non-interactive --allow-prune`.
+- Switching the installed branch requires separate interactive confirmation or `--non-interactive --allow-branch-switch`. When both conditions apply, both flags are required.
 
 ## Current behavior
 
-At [d839c6a](https://github.com/spnutz/agentkit/tree/d839c6a907673b4fb50aeb99900aa7a05d13a4fd), `skills/` offers `agentkit-handoff` and `agentkit-resume`. The registry (`config/skills.conf`) selects neither by default. `install.sh` calls `scripts/common.sh` to check managed files against `~/.agentkit/manifest.tsv`. Its `v3` identifies the schema. Branch and commit record the source.
+`skills/` provides complete skill bundles (`SKILL.md` plus optional recursive `scripts/`, `references/`, and `assets/`). `config/skills.conf` controls per-machine skill selection (empty by default on `main`), and `config/skill-policies.conf` controls per-skill invocation policies (`manual` default, `native` opt-in, with `agentkit-handoff` and `agentkit-resume` protected as `manual`).
 
-Switching branches leaves installed snapshots unchanged. Worktrees sharing HOME write to the same destinations, while [project handoffs](../../README.md#project-handoffs) stay local to each worktree and branch.
+`install.sh` calls `scripts/common.sh` to manage snapshots and `AGENTS.md` blocks tracked in `~/.agentkit/manifest.tsv` using **Manifest v4** (checksummed 7-column TSV with per-file modes and validated paths; v2 and v3 manifests upgrade transactionally to v4).
 
-## Proposed workflow
+Switching branches in Git leaves installed snapshots unchanged until explicitly installed. Worktrees sharing `HOME` write to the same destinations, while [project handoffs](../../README.md#project-handoffs) stay local to each worktree and branch.
 
-No AgentKit `machine/*` branches were visible during review. These examples use `machine/p-mac`.
+## Machine branch workflow
 
-- Branch from updated `origin/main` and open a PR to `main`. To share a local experiment, transfer only relevant commits or hunks. Check dependencies, private paths and company data. Keep machine settings out of the PR.
-- Keep selections on the machine branch. Check local edits, fetch and merge `origin/main`, then review the registry. Preview with `./install.sh --dry-run`, select and confirm with `./install.sh`, then run `./scripts/doctor.sh`. [Non-interactive installs](../../README.md#operate) apply the registry without prompting.
-- Check dependencies before picking a fix. Merging an older tag cannot downgrade a branch. Release tags, `VERSION`, profiles, `update.sh` and `agentkit-promote` remain proposals.
+- Branch from updated `origin/main` and open a PR to `main`. Keep machine-specific selections out of PRs to `main`.
+- Keep machine selections on a machine branch (for example `machine/p-mac`). Check local edits, fetch and merge `origin/main`, review `config/skills.conf` and `config/skill-policies.conf`, preview with `./install.sh --dry-run`, apply interactively with `./install.sh` (or `./install.sh --non-interactive` with explicit authorization flags when switching branches or pruning), and verify with `./scripts/doctor.sh`.
+- Older v2/v3 installers cannot read Manifest v4. Merge updated installer scripts onto machine branches before upgrading.
 
-## Installer audit
+## Installer audit status (resolved in M1)
 
-Line numbers refer to the reviewed commit. Recheck HEAD before acting. All nine scripts passed syntax checks. Evidence includes code review and in-memory simulations on Linux/Bash 5.2. Full macOS tests and client loading remain unverified.
+All findings from the initial `d839c6a` audit have been addressed and verified on macOS Bash 3.2 in M1 (see [docs/verification/m1-installer.md](../verification/m1-installer.md)):
 
-| ID | Finding | Evidence |
-|---|---|---|
-| H1 | Missing `skills/` can prompt removal of all skills and clear the registry on confirmation. Two skills yielded four deletes and two updates. A missing selected skill inside an existing directory stops discovery. | `scripts/interactive.sh:65–76,104–117,193–203` |
-| H2 | A simulated stat failure after rename left the latest write outside the rollback count. | `scripts/common.sh:196–205,242–255` |
-| H3 | Reloading the registry after selection can overwrite intervening edits. Recheck branch, revision, registry and sources before writing. | `scripts/common.sh:483–507,545–550` |
-| M1–M3 | With a reverse-ordered registry, switching modes rewrites the manifest. Automated branch switches only warn. Selection changes discard comments. | `scripts/common.sh:302–353,535–550`, `scripts/interactive.sh:41–63,262–270` |
-| M4–M6 | Doctor can miss lost execute bits and branch drift. Rollback tests count retained backups. Standalone `! grep` under `set -e` can mask failures. Git errors can look like clean or unborn states. | `scripts/common.sh:60–65,483–487,526–537`, `tests/interactive.sh:30–33,135,187–221` |
-| L1–L4 | Bound menu numbers, tighten front matter validation, split responsibilities in `common.sh` and isolate test fixtures from machine selections. | `scripts/interactive.sh:238–254`, `scripts/common.sh:271–284`, `tests/interactive.sh:20` |
-
-## Next steps
-
-Decide what evidence allows removal in both modes. Cover additions, updates, retirement, explicit deselection and unreadable sources. Test H1–H3 in an isolated macOS HOME with Bash 3.2. Repeating identical selections across modes should produce zero writes.
+| ID | Original finding | M1 resolution |
+| --- | --- | --- |
+| H1 | Missing `skills/` could prompt removal of all skills and clear the registry | Resolved (PR 2): discovery validates `skills/` and installed sources before planning; missing/damaged sources block even with `--allow-prune`; orphan skills and missing bundle resources require separate confirmation or `--allow-prune`. |
+| H2 | Simulated `stat` failure after rename left latest write outside rollback count | Resolved (PR 3): pending mutations (`pending_i`, staged `%d:%i:%Fm`, digest) are recorded before `mv`/`rm` and reverted or reported as conflicts during `cleanup`. |
+| H3 | Reloading registry after selection could overwrite intervening edits | Resolved (PR 4): original registry bytes/identity, policy file, Git provenance, source/bundle inventory, manifest, and destinations are revalidated under `.lock` before any backup or write. |
+| M1–M3 | Reverse-ordered registry rewrote manifest across modes; automated branch switches only warned; selection changes discarded comments | Resolved (PR 4–5): planner canonicalizes record order under C locale; branch switches require confirmation or `--allow-branch-switch`; `render_registry` preserves comments, blank lines, CRLF, and retained selection order. |
+| M4–M6 | Doctor missed lost execute bits and branch drift; rollback tests relied on backup counts; standalone `! grep` masked errors; Git errors masqueraded as clean/unborn | Resolved (PR 1, 4–5, 7): doctor checks modes and branch/revision drift; tests assert full state snapshots and verified backups; `assert_absent` checks exit status 1; `read_git_provenance` checks Git statuses explicitly. |
+| L1–L4 | Unbounded menu numbers; loose front matter checks; `common.sh` structure; machine selection leaking into test fixtures | Resolved (PR 1–2, 5, 7–8): bounded menu parsing, strict front matter validation, focused helpers, and isolated fixture copies. |
 
 ## References from tnptop/ccsetup
 
-- [Branch policy](https://github.com/tnptop/ccsetup#machine-branches) and merges into [thanapbh](https://github.com/tnptop/ccsetup/commit/dac1653cee6b155054d61b0b0b44c6d74eecab13) and [tnptop](https://github.com/tnptop/ccsetup/commit/fe77fbc45c595066203ef6de1884f852055d0528).
-- [Shared feature](https://github.com/tnptop/ccsetup/pull/31) and [selected machine changes](https://github.com/tnptop/ccsetup/pull/17). [Promote](https://github.com/tnptop/ccsetup/blob/main/claude/skills/promote-to-shared/SKILL.md) copies selected HOME files into a checkout. AgentKit's installed `AGENTS.md` combines multiple sources and may include private text.
-- [Skill update](https://github.com/tnptop/ccsetup/pull/23) and [pruning](https://github.com/tnptop/ccsetup/pull/24) use old and new locks plus source absence before backing up removed skills. AgentKit's registry records local choices, so deselection alone cannot establish upstream retirement.
+- [Branch policy](https://github.com/tnptop/ccsetup#machine-branches) and merges into [thanapbh](https://github.com/tnptop/ccsetup/commit/dac1653cee6b155054d2723b0b44c6d74eecab13) and [tnptop](https://github.com/tnptop/ccsetup/commit/fe77fbc45c595066203ef6de1884f852055d0528).
+- [Shared feature](https://github.com/tnptop/ccsetup/pull/31) and [selected machine changes](https://github.com/tnptop/ccsetup/pull/17).
+- [Skill update](https://github.com/tnptop/ccsetup/pull/23) and [pruning](https://github.com/tnptop/ccsetup/pull/24) informed AgentKit's explicit prune authorization design.
