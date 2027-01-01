@@ -14,6 +14,7 @@ mkdir "$HOME" "$t/bin"
 cd "$(dirname "$0")/.."
 r="$t/source repo"
 mkdir "$r"
+source tests/helpers.bash
 cp -R shared scripts codex agy *.sh "$r/"
 cd "$r"
 # A machine branch can have real skills enabled, including the fixture names.
@@ -30,14 +31,9 @@ write_manifest() {
     { shasum -a 256 < "$t/payload" | cut -d' ' -f1; cat "$t/payload"; } > "$m"
 }
 fail_manifest_write() {
-    cat > "$t/bin/mv" <<'MOCK'
-#!/bin/bash
-case "$*" in */manifest.tsv) exit 1;; esac
-exec /bin/mv "$@"
-MOCK
-    chmod +x "$t/bin/mv"
+    inject_publish_failure "$m"
     bad ./install.sh --non-interactive
-    rm "$t/bin/mv"
+    verify_publish_failure
 }
 c=$HOME/.codex/AGENTS.md
 a=$HOME/.gemini/AGENTS.md
@@ -58,7 +54,7 @@ grep -q "^DELETE $a" "$t/log"
 "$b/scripts/doctor.sh" > "$t/log"
 ./scripts/doctor.sh > "$t/log"
 grep -q '^Summary: .*0 failures' "$t/log"
-if grep -Eq '^(WRITE|CREATE|UPDATE|DELETE) ' "$t/log"; then exit 1; fi
+assert_absent '^(WRITE|CREATE|UPDATE|DELETE) ' "$t/log"
 [[ $s = "$(snapshot)" ]]
 echo "PASS fresh, spaces, repeat, dry runs, doctor"
 # Build a v2 fixture from before the handoff helper was managed.
@@ -77,7 +73,7 @@ done
 printf ' # test\r\n\nalpha\r\nbeta' > "$reg"
 s=$(snapshot)
 i --dry-run
-if grep -q 'Changing installed branch' "$t/log"; then exit 1; fi
+assert_absent 'Changing installed branch' "$t/log"
 awk '/^CREATE .*\/alpha\/agents\/openai.yaml$/ {policy=NR}
      /^CREATE .*\/alpha\/SKILL.md$/ {doc=NR}
      END {exit !(policy && doc>policy)}' "$t/log"
@@ -107,7 +103,9 @@ grep -q '^v3' "$m"
 printf 'policy:\n  allow_implicit_invocation: false\n' > "$t/expected-policy"
 cmp "$t/expected-policy" "$dest/alpha/agents/openai.yaml"
 cmp skills/alpha/SKILL.md "$dest/alpha/SKILL.md"
+steady=$(snapshot_state)
 i
+assert_state "$steady"
 grep -q 'install changes: 0' "$t/log"
 "$b/scripts/doctor.sh" > "$t/log"
 cp "$m" "$t/v3"
@@ -149,7 +147,7 @@ grep -q 'review drift' "$t/log"
 rm "$t/bin/codex" "$t/bin/agy"
 i
 grep -q 'skipping installation' "$t/log"
-if grep -Eq '^(CREATE|UPDATE|DELETE) ' "$t/log"; then exit 1; fi
+assert_absent '^(CREATE|UPDATE|DELETE) ' "$t/log"
 [[ $s = "$(snapshot)" ]]
 for cli in codex agy; do ln -s /usr/bin/true "$t/bin/$cli"; done
 policy=$dest/beta/agents/openai.yaml

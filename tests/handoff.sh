@@ -13,7 +13,8 @@ trap 'echo "Failure at line $LINENO"; cat "$fixture/error"' ERR
 mkdir "$HOME" "$fixture/bin" "$fixture/installer"
 : > "$fixture/error"
 cd "$(dirname "$0")/.."
-cp -R config skills scripts shared codex agy install.sh uninstall.sh "$fixture/installer/"
+source tests/helpers.bash
+copy_installer_fixture "$fixture/installer"
 cd "$fixture/installer"
 git init -qb fixture
 ln -s /usr/bin/true "$fixture/bin/codex"
@@ -134,7 +135,7 @@ rot=$(dirname "$rot_note")
 [[ $(ls "$rot/backups" | tr '\n' ' ') = '000002.md 000003.md 000004.md ' ]]
 grep -q 'version 2' "$rot/backups/000002.md"
 grep -q 'version 4' "$rot/backups/000004.md"
-! grep -q 'version 1' "$rot/backups"/*.md
+assert_absent 'version 1' "$rot/backups"/*.md
 [[ $(stat -f %Lp "$rot/backups") = 700 && $(stat -f %Lp "$rot/backups/000004.md") = 600 ]]
 status_is 0 "$helper" backups
 grep -q '^Latest: valid' "$fixture/output"
