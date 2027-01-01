@@ -63,10 +63,63 @@ metadata_ok() {
     printf '%s\n' "$listing" | awk 'NR>1 && $1!="com.apple.provenance" {exit 1}'
 }
 identity() { stat -f '%d:%i:%Fm:%Fc:%Lp:%g' "$1"; }
+record_plan_source() {
+    local p=$1 content=$2 h id
+    h=$(hash "$content") || { fail "Cannot hash $p"; return 1; }
+    id=$(identity "$p") || { fail "Cannot inspect $p"; return 1; }
+    plan_src_paths[plan_src_count]=$p
+    plan_src_hashes[plan_src_count]=$h
+    plan_src_identities[plan_src_count]=$id
+    plan_src_count=$((plan_src_count+1))
+}
+read_git_provenance() {
+    local check_status=${1:-} top ref rc=0 ref_rc=0 status_out
+    git_branch=; git_rev=
+    top=$(git -C "$root" rev-parse --show-toplevel 2>/dev/null) || { fail "Initialize Git in $root"; return 1; }
+    [[ $top = "$root" ]] || { fail "Initialize Git in $root"; return 1; }
+    ref=$(git -C "$root" symbolic-ref -q HEAD 2>/dev/null) || rc=$?
+    if [[ $rc != 0 || $ref != refs/heads/* ]]; then
+        fail "Check out a named branch"
+        return 1
+    fi
+    git_branch=${ref#refs/heads/}
+    rc=0
+    git_rev=$(git -C "$root" rev-parse --verify -q HEAD 2>/dev/null) || rc=$?
+    if [[ $rc = 0 ]]; then
+        [[ $git_rev =~ ^[0-9a-f]{40,64}$ ]] || { fail "Cannot determine Git revision"; return 1; }
+    elif [[ $rc = 1 ]]; then
+        # Confirm a genuinely unborn branch rather than a broken ref or Git error.
+        git -C "$root" show-ref --verify -q "$ref" 2>/dev/null || ref_rc=$?
+        if [[ $ref_rc != 1 ]]; then
+            fail "Cannot determine Git revision"
+            return 1
+        fi
+        git_rev=unborn
+    else
+        fail "Cannot determine Git revision"
+        return 1
+    fi
+    status_out=$(git --no-optional-locks -C "$root" status --porcelain) || { fail "Cannot read Git status"; return 1; }
+    if [[ $check_status = --check-status && -n $status_out ]]; then
+        warn "Using working tree changes"
+    fi
+    return 0
+}
 queue() {
-    local path=$1 action=$2 data=$3 parent
+    local path=$1 action=$2 data=$3 parent uh uid
     if [[ $action = WRITE && $present = 1 && $value = "$data" ]]; then
-        if [[ $op = doctor ]]; then pass "Current $path"; else echo "UNCHANGED $path"; fi
+        if [[ $op = doctor ]]; then pass "Current $path"
+        else
+            echo "UNCHANGED $path"
+            if [[ $op = install ]]; then
+                uh=$(hash "$value") || { fail "Cannot hash $path"; return; }
+                uid=$(identity "$path") || { fail "Cannot inspect $path"; return; }
+                unchanged_paths[unchanged_count]=$path
+                unchanged_hashes[unchanged_count]=$uh
+                unchanged_identities[unchanged_count]=$uid
+                unchanged_count=$((unchanged_count+1))
+            fi
+        fi
         return
     fi
     parent=$(dirname "$path")
@@ -267,6 +320,67 @@ cleanup() {
     done
     rmdir "$lock"
 }
+revalidate_plan_inputs() {
+    local idx p cur_listing name
+    load "$meta" || { fail "Stale plan: inspect $meta"; return 1; }
+    if [[ $present != "$orig_meta_present" ]] ||
+        [[ $orig_meta_present = 1 && ( $value != "$orig_meta_bytes" || $(identity "$meta") != "$orig_meta_identity" ) ]]; then
+        fail "Stale plan: manifest changed before apply"
+        return 1
+    fi
+    if [[ $source_ok = 1 ]]; then
+        load "$root/config/skills.conf" || { fail "Stale plan: inspect config/skills.conf"; return 1; }
+        if [[ $present != 1 || $value != "$orig_registry_bytes" ||
+            $(identity "$root/config/skills.conf") != "$orig_registry_identity" ]]; then
+            fail "Stale plan: config/skills.conf changed before apply"
+            return 1
+        fi
+        read_git_provenance || return 1
+        if [[ $git_branch != "$branch" || $git_rev != "$rev" ]]; then
+            fail "Stale plan: Git provenance changed ($branch $rev -> $git_branch $git_rev)"
+            return 1
+        fi
+        validate_skill_root || return 1
+        cur_listing=$(ls -A "$root/skills" | LC_ALL=C sort) || { fail "Stale plan: inspect skills directory"; return 1; }
+        if [[ $cur_listing != "$orig_skills_listing" ]]; then
+            fail "Stale plan: skills directory changed before apply"
+            return 1
+        fi
+        for name in $prune_candidates; do
+            if [[ -e $root/skills/$name || -L $root/skills/$name ]]; then
+                fail "Stale plan: prune candidate skills/$name reappeared"
+                return 1
+            fi
+        done
+        for ((idx=0; idx<plan_src_count; idx++)); do
+            p=${plan_src_paths[idx]}
+            if ! load "$p" || [[ $present != 1 || $(identity "$p") != "${plan_src_identities[idx]}" ||
+                $(hash "$value") != "${plan_src_hashes[idx]}" ]]; then
+                fail "Stale plan: source changed $p"
+                return 1
+            fi
+        done
+    fi
+    if [[ $op = install && $c = 1 && -s $codex_dir/AGENTS.override.md ]]; then
+        fail "Stale plan: review Codex global override"
+        return 1
+    fi
+    for name in $skills_to_install; do
+        if ! available_skill_dir "$HOME/.agents/skills/$name"; then
+            fail "Stale plan: destination changed for skill $name"
+            return 1
+        fi
+    done
+    for ((idx=0; idx<unchanged_count; idx++)); do
+        p=${unchanged_paths[idx]}
+        if ! load "$p" || [[ $present != 1 || $(identity "$p") != "${unchanged_identities[idx]}" ||
+            $(hash "$value") != "${unchanged_hashes[idx]}" ]]; then
+            fail "Stale plan: destination changed $p"
+            return 1
+        fi
+    done
+    return 0
+}
 apply_changes() {
     local i p mode staged staged_digest
     tmp=; done_count=0; pending_i=-1; pending_staged=; pending_digest=; backup=
@@ -274,6 +388,7 @@ apply_changes() {
     mkdir "$lock" || { fail "Check active or stale lock $lock"; exit 1; }
     trap cleanup EXIT
     trap 'exit 1' INT TERM HUP
+    revalidate_plan_inputs || exit 1
     for ((i=0;i<n;i++)); do
         p=${paths[i]}
         unchanged || { fail "Destination changed $p. Review before retrying"; exit 1; }
@@ -398,8 +513,12 @@ load_registry() {
     local name registry
     registry_skills=
     registry_count=0
+    orig_registry_bytes=
+    orig_registry_identity=
     load "$root/config/skills.conf" && [[ $present = 1 ]] || { fail "Restore regular config/skills.conf"; return 1; }
     registry=$value
+    orig_registry_bytes=$registry
+    orig_registry_identity=$(identity "$root/config/skills.conf") || { fail "Inspect config/skills.conf"; return 1; }
     while IFS= read -r name; do
         name=${name%$'\r'}
         [[ $name =~ ^[[:space:]]*(#.*)?$ ]] && continue
@@ -430,6 +549,7 @@ prepare_skills() {
             fail "Check skills/$name/SKILL.md name, description and body"
             return 1
         fi
+        record_plan_source "$root/skills/$name/SKILL.md" "$value" || return 1
         skill_docs[skill_count]=$value
         skill_count=$((skill_count+1))
     done
@@ -441,6 +561,7 @@ prepare_skills() {
         if [[ ! -e $dir && ! -L $dir && " $registry_skills " != *" $name "* ]]; then
             prune_candidates="${prune_candidates:+$prune_candidates }$name"
         elif load_skill_source "$name"; then
+            record_plan_source "$root/skills/$name/SKILL.md" "$value" || return 1
             skills_to_remove="${skills_to_remove:+$skills_to_remove }$name"
         else
             fail "Inspect invalid installed skill source skills/$name/SKILL.md"
@@ -515,8 +636,12 @@ load_interactive_helper() {
 }
 run() {
     op=$1; shift
-    dry=; non_interactive=0; allow_prune=0; interactive=0; show_help=0
+    dry=; non_interactive=0; allow_prune=0; allow_branch_switch=0; interactive=0; show_help=0
     selection_override=0; selected_skills=; registry_changed=0; selection_cancelled=0
+    branch_switched=0; installed_ver=; installed_branch=; installed_rev=
+    plan_src_paths=(); plan_src_hashes=(); plan_src_identities=(); plan_src_count=0
+    unchanged_paths=(); unchanged_hashes=(); unchanged_identities=(); unchanged_count=0
+    orig_meta_present=0; orig_meta_bytes=; orig_meta_identity=; orig_skills_listing=
     if [[ $op = install ]]; then
         while [[ $# -gt 0 ]]; do
             case $1 in
@@ -529,6 +654,9 @@ run() {
                 --allow-prune)
                     [[ $allow_prune = 0 ]] || exit 2
                     allow_prune=1 ;;
+                --allow-branch-switch)
+                    [[ $allow_branch_switch = 0 ]] || exit 2
+                    allow_branch_switch=1 ;;
                 --help|-h)
                     [[ $show_help = 0 ]] || exit 2
                     show_help=1 ;;
@@ -538,6 +666,7 @@ run() {
             shift
         done
         [[ $allow_prune = 0 || $non_interactive = 1 ]] || exit 2
+        [[ $allow_branch_switch = 0 || $non_interactive = 1 ]] || exit 2
         if [[ $show_help = 1 ]]; then
             if [[ -n $dry || $non_interactive = 1 ]]; then exit 2; fi
             errors=0
@@ -588,7 +717,9 @@ run() {
     fi
     load "$meta" || { fail "Inspect $meta"; exit 1; }
     raw_meta=$value; previous=$value; had=$present; installed_skills=
+    orig_meta_present=$had; orig_meta_bytes=$raw_meta
     if [[ $had = 1 ]]; then
+        orig_meta_identity=$(identity "$meta") || { fail "Inspect $meta"; exit 1; }
         checksum=${raw_meta%%$'\n'*}
         previous=${raw_meta#*$'\n'}
         if [[ ! $checksum =~ ^[a-f0-9]{64}$ || $checksum != "$(hash "$previous")" || $previous != *$'\n' ]] ||
@@ -596,6 +727,7 @@ run() {
             fail "Incomplete, legacy or corrupt manifest. Preserve files and recover matching manifest and originals from $base/backups"
             exit 1
         fi
+        IFS=$'\t' read -r installed_ver installed_branch installed_rev _ <<< "${previous%%$'\n'*}"
         pass "Installed ${previous%%$'\n'*}"
     elif [[ $op = uninstall ]]; then
         for f in "${files[@]}" "$handoff_helper"; do
@@ -609,19 +741,22 @@ run() {
     if [[ $op = install && $c$a = 00 && $had = 0 ]]; then warn "No CLI available, skipping installation"; return; fi
     if [[ $op = uninstall || $root = "$base" || ( $op = install && $c$a = 00 ) ]]; then source_ok=0
     else
-        [[ $(git -C "$root" rev-parse --show-toplevel 2>/dev/null || :) = "$root" ]] || { fail "Initialize Git in $root"; exit 1; }
-        branch=$(git -C "$root" symbolic-ref --short HEAD) || { fail "Check out a branch"; exit 1; }
-        rev=$(git -C "$root" rev-parse --verify HEAD 2>/dev/null || echo unborn)
+        read_git_provenance --check-status || exit 1
+        branch=$git_branch; rev=$git_rev
         pass "Source $branch $rev"
-        [[ -z $(git --no-optional-locks -C "$root" status --porcelain) ]] || warn "Using working tree changes"
+        if [[ $op = install && $had = 1 && $installed_branch != "$branch" ]]; then
+            branch_switched=1
+        fi
         for f in codex agy; do
             load "$root/$f/AGENTS.md" && [[ -n $value && $value != *agentkit:* ]] ||
                 { fail "Check $f adapter. Use nonempty regular text without reserved markers"; exit 1; }
+            record_plan_source "$root/$f/AGENTS.md" "$value" || exit 1
             if [[ $f = codex ]]; then codex_part=$value; else agy_part=$value; fi
         done
         shared=; index=0
         for f in "${files[@]}"; do
             load "$root/$f" && [[ -n $value ]] || { fail "Check source $f"; exit 1; }
+            record_plan_source "$root/$f" "$value" || exit 1
             sources[index]=$value; index=$((index+1))
             if [[ $f = shared/* && $value = *agentkit:* ]]; then fail "Remove reserved markers from $f"; exit 1; fi
             if [[ $f = shared/* ]]; then shared+="$value"$'\n'; fi
@@ -629,6 +764,7 @@ run() {
     fi
     if [[ $source_ok = 1 ]]; then
         validate_skill_root || exit 1
+        orig_skills_listing=$(ls -A "$root/skills" | LC_ALL=C sort) || { fail "Inspect skills directory $root/skills"; exit 1; }
         load_registry || exit 1
     fi
     if [[ $interactive = 1 && $source_ok = 1 ]]; then
@@ -648,6 +784,7 @@ run() {
     if [[ $source_ok = 1 ]]; then
         load "$root/$handoff_helper" && [[ $present = 1 && -n $value ]] ||
             { fail "Check source $handoff_helper"; exit 1; }
+        record_plan_source "$root/$handoff_helper" "$value" || exit 1
         helper_source=$value
     fi
     plan_file "$handoff_helper" "$base/$handoff_helper" 1 "$helper_source"
@@ -656,14 +793,24 @@ run() {
     plan_skills
     [[ $seen = $(printf %s "$previous" | awk 'END {print NR ? NR-1 : 0}') ]] || fail "Unknown manifest entries"
     [[ $errors = 0 ]] || exit 1
+    local auth_failed=0
+    if [[ $branch_switched = 1 ]]; then
+        warn "Changing installed branch: $installed_branch -> $branch"
+        echo "Branch transition: $installed_branch -> $branch"
+        if [[ $op = install && -z $dry && $interactive = 0 && $allow_branch_switch = 0 ]]; then
+            fail "Branch switch not authorized. Pass --non-interactive --allow-branch-switch to switch from $installed_branch to $branch."
+            auth_failed=1
+        fi
+    fi
     if [[ -n $prune_candidates ]]; then
         echo "Prune candidates: $prune_candidates"
         echo "Pruning requires separate confirmation or --non-interactive --allow-prune."
         if [[ $op = install && -z $dry && $interactive = 0 && $allow_prune = 0 ]]; then
             fail "Pruning not authorized. No changes were made."
-            exit 1
+            auth_failed=1
         fi
     fi
+    [[ $auth_failed = 0 ]] || exit 1
     if [[ $op = doctor ]]; then
         if [[ $had = 1 ]]; then pass "Manifest and managed files checked"; fi
         if ((n)); then warn "Run install --dry-run to review drift"; fi
@@ -674,7 +821,6 @@ run() {
     if [[ $op = uninstall ]]; then queue "$meta" DELETE ""
     else
         prefix="v3"$'\t'"$branch"$'\t'"$rev"$'\t'
-        if [[ $had = 1 && ${previous#*$'\t'} != "$branch"$'\t'* ]]; then warn "Changing installed branch"; fi
         if [[ $n != 0 || $previous != "$prefix"* || ${previous#*$'\n'} != "$manifest" ]]; then
             timestamp=$(date -u +%FT%TZ) && [[ -n $timestamp ]] || { fail "Cannot date manifest"; exit 1; }
             payload="$prefix$timestamp"$'\t'"$skill_count"$'\n'"$manifest"
@@ -686,7 +832,9 @@ run() {
         if [[ $interactive = 1 && $registry_changed = 1 ]]; then
             new_registry=$(render_registry "$selected_skills")
             new_registry=${new_registry%.}
-            load "$root/config/skills.conf" && [[ $present = 1 ]] || { fail "Restore regular config/skills.conf"; exit 1; }
+            load "$root/config/skills.conf" && [[ $present = 1 && $value = "$orig_registry_bytes" &&
+                $(identity "$root/config/skills.conf") = "$orig_registry_identity" ]] ||
+                { fail "Stale plan: config/skills.conf changed during selection"; exit 1; }
             queue "$root/config/skills.conf" WRITE "$new_registry"
         fi
     fi

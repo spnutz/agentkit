@@ -71,10 +71,35 @@ MOCK
 }
 
 verify_publish_failure() {
-    rm -f "$TMPDIR/bin/mv" "$TMPDIR/bin/stat" "$TMPDIR/bin/rm" "$TMPDIR/renamed"
+    rm -f "$TMPDIR/bin/mv" "$TMPDIR/bin/stat" "$TMPDIR/bin/rm" "$TMPDIR/bin/mkdir" "$TMPDIR/renamed" "$TMPDIR/hooked"
     [[ $(cat "$TMPDIR/injected") = "$FAIL_DESTINATION" ]]
     rm "$TMPDIR/injected"
-    unset FAIL_DESTINATION CONCURRENT_CONTENT
+    unset FAIL_DESTINATION CONCURRENT_CONTENT LOCK_HOOK_SCRIPT
+    [[ ! -e $HOME/.agentkit/.lock && ! -L $HOME/.agentkit/.lock ]]
+}
+
+# Run a one-shot hook right after .lock is acquired (before revalidate_plan_inputs).
+inject_lock_hook() {
+    [[ $TMPDIR = /private/tmp/agentkit* && $HOME = "$TMPDIR/home" ]]
+    printf '%s\n' "$1" > "$TMPDIR/lock-hook.sh"
+    rm -f "$TMPDIR/hooked"
+    cat > "$TMPDIR/bin/mkdir" <<'MOCK'
+#!/bin/bash
+if [[ ${!#} = "$HOME/.agentkit/.lock" && ! -f $TMPDIR/hooked ]]; then
+    /bin/mkdir "$@" || exit $?
+    : > "$TMPDIR/hooked"
+    /bin/bash "$TMPDIR/lock-hook.sh" || exit $?
+    exit 0
+fi
+exec /bin/mkdir "$@"
+MOCK
+    chmod +x "$TMPDIR/bin/mkdir"
+}
+
+verify_lock_hook() {
+    rm -f "$TMPDIR/bin/mkdir" "$TMPDIR/lock-hook.sh"
+    [[ -f $TMPDIR/hooked ]]
+    rm -f "$TMPDIR/hooked"
     [[ ! -e $HOME/.agentkit/.lock && ! -L $HOME/.agentkit/.lock ]]
 }
 

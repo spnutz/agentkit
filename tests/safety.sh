@@ -1,5 +1,6 @@
 #!/bin/bash
 set -euo pipefail
+set -E
 if [[ ${1:-} != isolated ]]; then
     t=$(mktemp -d /private/tmp/agentkit-safety.XXXXXX)
     trap 'rm -rf "$t"' EXIT
@@ -269,3 +270,165 @@ grep -Fq "$backup" "$t/log"
 [[ $(cat "$resume_dest/SKILL.md") = "external writer edit" ]]
 cmp "$t/handoff-orig" "$handoff_dest/SKILL.md"
 echo "PASS pending rollback transactions, post-rename/post-delete recovery and conflict preservation"
+
+# PR 4: Protect installation plans from stale inputs, Git errors and branch authorization.
+# Reset clean fixture with real Git commits for branch/revision/detached tests.
+cat "$t/handoff-orig" > skills/agentkit-handoff/SKILL.md
+cat "$t/sources/agentkit-resume/SKILL.md" > skills/agentkit-resume/SKILL.md
+cat "$t/sources/agentkit-resume/SKILL.md" > "$resume_dest/SKILL.md"
+./uninstall.sh > "$t/log"
+printf 'agentkit-handoff\n' > "$reg"
+git config user.name "Test"
+git config user.email "test@example.com"
+git add -A
+git commit -q -m "initial"
+
+# Fresh install on a named branch needs no --allow-branch-switch.
+git checkout -qb machine/fresh
+./install.sh --non-interactive > "$t/log"
+grep -Fq '[PASS] install completed' "$t/log"
+
+# Branch switch requires authorization in non-interactive mode; dry-run needs none.
+git checkout -qb machine/next
+assert_read_only ./install.sh --dry-run > "$t/log"
+grep -Fq 'Branch transition: machine/fresh -> machine/next' "$t/log"
+reject_install --non-interactive
+grep -Fq 'Branch switch not authorized' "$t/log"
+./install.sh --non-interactive --allow-branch-switch > "$t/log"
+grep -Fq '[PASS] install completed' "$t/log"
+
+# Combined branch switch and prune candidate require BOTH flags.
+git checkout -qb machine/pruned
+rm -rf skills/agentkit-handoff
+printf '# none\n' > "$reg"
+assert_read_only ./install.sh --dry-run > "$t/log"
+grep -Fq 'Branch transition: machine/next -> machine/pruned' "$t/log"
+grep -Fq 'Prune candidates: agentkit-handoff' "$t/log"
+reject_install --non-interactive
+grep -Fq 'Branch switch not authorized' "$t/log"
+grep -Fq 'Pruning not authorized' "$t/log"
+reject_install --non-interactive --allow-branch-switch
+grep -Fq 'Pruning not authorized' "$t/log"
+reject_install --non-interactive --allow-prune
+grep -Fq 'Branch switch not authorized' "$t/log"
+./install.sh --non-interactive --allow-branch-switch --allow-prune > "$t/log"
+[[ ! -e $handoff_dest/SKILL.md ]]
+echo "PASS branch transition preview, authorization and combined flags"
+
+# Detached HEAD and Git command errors must fail closed without writes.
+git checkout -q --detach HEAD
+reject_install --non-interactive --allow-branch-switch
+grep -Fq 'Check out a named branch' "$t/log"
+git checkout -q machine/pruned
+
+# Restore handoff skill and commit so we have a committed branch.
+cp -R "$t/sources/agentkit-handoff" skills/
+printf 'agentkit-handoff\n' > "$reg"
+git add -A
+git commit --allow-empty -q -m "restore handoff"
+./install.sh --non-interactive > "$t/log"
+
+# Git status error must not be treated as clean working tree.
+cat > "$t/bin/git" <<'MOCK'
+#!/bin/bash
+for arg in "$@"; do
+    if [[ $arg = status ]]; then exit 128; fi
+done
+exec /usr/bin/git "$@"
+MOCK
+chmod +x "$t/bin/git"
+reject_install --non-interactive
+grep -Fq 'Cannot read Git status' "$t/log"
+
+# Git rev-parse --verify error (128 or 1 on committed ref) must not masquerade as unborn.
+cat > "$t/bin/git" <<'MOCK'
+#!/bin/bash
+for arg in "$@"; do
+    if [[ $arg = --verify ]]; then exit 128; fi
+done
+exec /usr/bin/git "$@"
+MOCK
+chmod +x "$t/bin/git"
+reject_install --non-interactive
+grep -Fq 'Cannot determine Git revision' "$t/log"
+
+cat > "$t/bin/git" <<'MOCK'
+#!/bin/bash
+prev=
+for arg in "$@"; do
+    if [[ $prev = --verify && $arg = -q ]]; then
+        for a2 in "$@"; do
+            if [[ $a2 = HEAD ]]; then exit 1; fi
+        done
+    fi
+    prev=$arg
+done
+exec /usr/bin/git "$@"
+MOCK
+chmod +x "$t/bin/git"
+reject_install --non-interactive
+grep -Fq 'Cannot determine Git revision' "$t/log"
+rm "$t/bin/git"
+echo "PASS detached HEAD and Git error detection"
+
+# Stale plan revalidation under lock: trigger each drift right after lock acquisition.
+# Make sure an actual update is queued so apply_changes runs.
+printf 'agentkit-handoff\nagentkit-resume\n' > "$reg"
+run_stale_case() {
+    local expected_msg=$1 hook_code=$2 restore_code=$3
+    local pre_home pre_cfg status=0
+    inject_lock_hook "$hook_code"
+    ./install.sh --non-interactive > "$t/log" 2>&1 || status=$?
+    [[ $status = 1 ]]
+    verify_lock_hook
+    grep -Fq "$expected_msg" "$t/log"
+    [[ ! -e $resume_dest/SKILL.md && ! -e $resume_dest/agents/openai.yaml ]]
+    eval "$restore_code"
+}
+
+# 1. Stale registry
+cp "$reg" "$t/reg-save"
+run_stale_case 'Stale plan: config/skills.conf changed' \
+    "printf '# edited under lock\nagentkit-handoff\n' > \"$PWD/$reg\"" \
+    "cp \"$t/reg-save\" \"$reg\""
+
+# 2. Stale source file
+cp shared/rules/git.md "$t/git-rule-save"
+run_stale_case 'Stale plan: source changed' \
+    "printf '\n# drifted\n' >> \"$PWD/shared/rules/git.md\"" \
+    "cp \"$t/git-rule-save\" shared/rules/git.md"
+
+# 3. Stale skills directory inventory
+run_stale_case 'Stale plan: skills directory changed' \
+    "mkdir -p \"$PWD/skills/extra-skill\"" \
+    "rmdir skills/extra-skill"
+
+# 4. Stale manifest
+cp "$manifest" "$t/manifest-save"
+run_stale_case 'Stale plan: manifest changed' \
+    "printf '# drift\n' >> \"$manifest\"" \
+    "cp \"$t/manifest-save\" \"$manifest\""
+
+# 5. Stale Git revision (new commit before apply)
+orig_head=$(git rev-parse HEAD)
+run_stale_case 'Stale plan: Git provenance changed' \
+    "git -C \"$PWD\" commit --allow-empty -q -m 'concurrent commit'" \
+    "git reset -q --soft \"$orig_head\""
+
+# 6. Stale Git branch (branch switch before apply)
+run_stale_case 'Stale plan: Git provenance changed' \
+    "git -C \"$PWD\" symbolic-ref HEAD refs/heads/machine/other" \
+    "git symbolic-ref HEAD refs/heads/machine/pruned"
+
+# 7. Stale destination (new file dropped in target skill dir before apply)
+run_stale_case 'Stale plan: destination changed for skill agentkit-resume' \
+    "mkdir -p \"$resume_dest\" && printf 'mine\n' > \"$resume_dest/.personal\"" \
+    "rm -f \"$resume_dest/.personal\""
+
+# 8. Stale unchanged destination (existing managed file mutated before apply)
+cp "$handoff_dest/SKILL.md" "$t/hdoc-save"
+run_stale_case "Stale plan: destination changed $handoff_dest/SKILL.md" \
+    "printf 'concurrent\n' >> \"$handoff_dest/SKILL.md\"" \
+    "cp \"$t/hdoc-save\" \"$handoff_dest/SKILL.md\""
+
+echo "PASS stale plan revalidation under lock for registry, source, inventory, manifest, Git and destination"

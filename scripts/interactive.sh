@@ -7,10 +7,11 @@ Usage: ./install.sh [OPTIONS]
 Install or update AgentKit instructions, helper scripts, and shared skills.
 
 Options:
-  --dry-run          Preview planned changes using current config/skills.conf without modifying files.
-  --non-interactive  Apply changes using current config/skills.conf without prompting.
-  --allow-prune      With --non-interactive, authorize removal of verified skills absent from both registry and checkout.
-  --help, -h         Show this help message and exit.
+  --dry-run              Preview planned changes using current config/skills.conf without modifying files.
+  --non-interactive      Apply changes using current config/skills.conf without prompting.
+  --allow-branch-switch  With --non-interactive, authorize changing the installed branch.
+  --allow-prune          With --non-interactive, authorize removal of verified skills absent from both registry and checkout.
+  --help, -h             Show this help message and exit.
 
 Default behavior:
   When run in an interactive terminal without --dry-run or --non-interactive,
@@ -140,6 +141,9 @@ print_skill_menu() {
     printf '\nAgentKit Installer\n'
     printf -- '-----------------------------\n\n'
     printf 'Branch: %s\n' "$branch"
+    if [[ ${branch_switched:-0} = 1 ]]; then
+        printf 'Installed branch: %s -> proposed: %s\n' "$installed_branch" "$branch"
+    fi
     printf 'Installed manifest: %s\n' "$manifest_summary"
     printf 'Active CLIs: %s\n\n' "$cli_summary"
 
@@ -280,6 +284,10 @@ confirm_install_plan() {
     printf '\nInstallation Plan Summary\n'
     printf -- '-----------------------------\n'
     printf 'Planned file changes: %d\n' "$n"
+    if [[ ${branch_switched:-0} = 1 ]]; then
+        printf 'Installed branch: %s\n' "$installed_branch"
+        printf 'Proposed branch: %s\n' "$branch"
+    fi
     if [[ -n ${skills_to_install:-} ]]; then
         printf 'Skills to install: %s\n' "$skills_to_install"
     fi
@@ -288,6 +296,9 @@ confirm_install_plan() {
     fi
     if [[ ${registry_changed:-0} = 1 ]]; then
         printf 'Skill registry: config/skills.conf will be updated\n'
+    fi
+    if [[ ${branch_switched:-0} = 1 ]]; then
+        confirm_yes "Switch installed branch from $installed_branch to $branch?" || return 1
     fi
     if [[ -n ${prune_candidates:-} ]]; then
         printf 'Installed skills absent from this checkout: %s\n' "$prune_candidates"

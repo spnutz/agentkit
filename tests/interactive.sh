@@ -49,10 +49,14 @@ run_interactive() {
 status_is 0 ./install.sh --help
 grep -q -- '--non-interactive' "$t/log"
 grep -q -- '--dry-run' "$t/log"
+grep -q -- '--allow-branch-switch' "$t/log"
 grep -q -- '--allow-prune' "$t/log"
 status_is 2 ./install.sh --allow-prune
+status_is 2 ./install.sh --allow-branch-switch
 status_is 2 ./install.sh --non-interactive --allow-prune --allow-prune
+status_is 2 ./install.sh --non-interactive --allow-branch-switch --allow-branch-switch
 status_is 2 ./install.sh --non-interactive --allow-prune --help
+status_is 2 ./install.sh --non-interactive --allow-branch-switch --help
 status_is 0 ./install.sh -h
 status_is 2 ./install.sh --unknown
 status_is 2 ./install.sh extra
@@ -251,8 +255,18 @@ assert_absent 'Selection:|^(CREATE|UPDATE|DELETE) ' "$t/log"
 assert_state "$s" "$HOME" "$r/config"
 echo "PASS damaged unregistered installed skills block discovery before selection"
 rm -rf "$r/skills/zeta"
-for answer in '' $'\n' $'n\n' $'maybe\n' $'y\nn\n' $'y\n'; do
+# Declining branch switch cancels before prune prompt.
+for answer in '' $'\n' $'n\n' $'maybe\n'; do
     run_interactive $'1 2\nc\n'"$answer"
+    grep -Fq 'Switch installed branch from main to machine/test? [y/N]' "$t/log"
+    assert_absent 'Prune these managed skills\?' "$t/log"
+    grep -q 'Installation cancelled' "$t/log"
+    assert_state "$s" "$HOME" "$r/config"
+done
+# Confirming branch switch then declining prune or final confirmation cancels cleanly.
+for answer in '' $'\n' $'n\n' $'maybe\n' $'y\nn\n' $'y\n'; do
+    run_interactive $'1 2\nc\ny\n'"$answer"
+    grep -Fq 'Switch installed branch from main to machine/test? [y/N]' "$t/log"
     grep -Fq 'Prune these managed skills? [y/N]' "$t/log"
     grep -q 'Skills to remove: agentkit-handoff' "$t/log"
     grep -q 'Skills to install: agentkit-resume' "$t/log"
@@ -260,12 +274,38 @@ for answer in '' $'\n' $'n\n' $'maybe\n' $'y\nn\n' $'y\n'; do
     grep -q 'Installation cancelled' "$t/log"
     assert_state "$s" "$HOME" "$r/config"
 done
-run_interactive $'c\nyes\ny\n'
+run_interactive $'c\ny\nyes\ny\n'
 grep -q 'Changing installed branch' "$t/log"
+grep -q 'Branch transition: main -> machine/test' "$t/log"
 grep -q 'Prune candidates: zeta' "$t/log"
 [[ ! -e $dest/zeta/SKILL.md && ! -e $dest/zeta/agents/openai.yaml ]]
 git symbolic-ref HEAD refs/heads/main
 echo "PASS machine branch switching removes orphaned skill after explicit confirmation"
+
+# H3: Editing config/skills.conf while the interactive menu is open must abort and preserve the edit.
+./install.sh --non-interactive --allow-branch-switch > "$t/log"
+mkfifo "$t/menu-in"
+exec 3<> "$t/menu-in"
+: > "$t/log"
+env AGENTKIT_FORCE_INTERACTIVE=1 ./install.sh < "$t/menu-in" 3<&- > "$t/log" 2>&1 &
+menu_pid=$!
+for ((attempt=0; attempt<100; attempt++)); do
+    if grep -q 'Selection:' "$t/log"; then break; fi
+    sleep 0.05
+done
+grep -q 'Selection:' "$t/log"
+printf '# intervening manual edit\nagentkit-handoff\n' > "$reg"
+after_edit=$(snapshot_state "$HOME" "$r/config")
+printf '2\nc\ny\n' >&3
+exec 3>&-
+menu_rc=0
+wait "$menu_pid" || menu_rc=$?
+[[ $menu_rc = 1 ]]
+grep -q 'Stale plan: config/skills.conf changed' "$t/log"
+assert_state "$after_edit" "$HOME" "$r/config"
+grep -Fq '# intervening manual edit' "$reg"
+rm -f "$t/menu-in"
+echo "PASS interactive stale registry edit rejected without clobbering intervening edit"
 
 # 13. Upgrade from Manifest v2 via Interactive Mode
 ./uninstall.sh > "$t/log"
