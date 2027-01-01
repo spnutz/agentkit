@@ -185,3 +185,87 @@ mkdir skills
 ./install.sh --non-interactive > "$t/log"
 grep -Fq '[PASS] install completed' "$t/log"
 echo "PASS authorized prune, drift protection, backup bytes and unmanaged content"
+
+# PR 3: Close rollback transaction gaps (post-rename stat, post-rename error,
+# post-delete error, concurrent edit and recreation conflict preservation).
+rm "$dest/agents/.personal"
+cp -R "$t/sources/agentkit-handoff" "$t/sources/agentkit-resume" skills/
+printf 'agentkit-handoff\n' > "$reg"
+./install.sh --non-interactive > "$t/log"
+handoff_dest=$HOME/.agents/skills/agentkit-handoff
+resume_dest=$HOME/.agents/skills/agentkit-resume
+
+# 1. Post-rename stat failure on updating an existing skill doc (H2).
+cp skills/agentkit-handoff/SKILL.md "$t/handoff-orig"
+echo "updated line" >> skills/agentkit-handoff/SKILL.md
+before=$(snapshot_state --rollback "$HOME" config)
+inject_post_rename_stat_failure "$handoff_dest/SKILL.md"
+status=0
+./install.sh --non-interactive > "$t/log" 2>&1 || status=$?
+[[ $status != 0 ]]
+verify_publish_failure
+backup=$(sed -n 's/^.*Backup //p' "$t/log")
+verify_backup "$backup" "$handoff_dest/SKILL.md" "$manifest"
+assert_state "$before" --rollback --exclude-backup "$backup" "$HOME" config
+cmp "$t/handoff-orig" "$handoff_dest/SKILL.md"
+cp "$t/handoff-orig" skills/agentkit-handoff/SKILL.md
+
+# 2. Post-rename error on newly created skill file (existed=0) rolls back creation.
+printf 'agentkit-handoff\nagentkit-resume\n' > "$reg"
+mkdir -p "$resume_dest/agents"
+before=$(snapshot_state --rollback "$HOME" config)
+inject_post_rename_error "$resume_dest/SKILL.md"
+status=0
+./install.sh --non-interactive > "$t/log" 2>&1 || status=$?
+[[ $status != 0 ]]
+verify_publish_failure
+backup=$(sed -n 's/^.*Backup //p' "$t/log")
+verify_backup "$backup" "$manifest"
+assert_state "$before" --rollback --exclude-backup "$backup" "$HOME" config
+[[ ! -e $resume_dest/SKILL.md && ! -e $resume_dest/agents/openai.yaml ]]
+./install.sh --non-interactive > "$t/log"
+
+# 3. Post-delete failure during skill removal restores deleted file and prior deletes.
+printf 'agentkit-handoff\n' > "$reg"
+before=$(snapshot_state --rollback "$HOME" config)
+inject_post_delete_failure "$resume_dest/agents/openai.yaml"
+status=0
+./install.sh --non-interactive > "$t/log" 2>&1 || status=$?
+[[ $status != 0 ]]
+verify_publish_failure
+backup=$(sed -n 's/^.*Backup //p' "$t/log")
+verify_backup "$backup" "$resume_dest/SKILL.md" "$resume_dest/agents/openai.yaml" "$manifest"
+assert_state "$before" --rollback --exclude-backup "$backup" "$HOME" config
+cmp skills/agentkit-resume/SKILL.md "$resume_dest/SKILL.md"
+[[ -f $resume_dest/agents/openai.yaml ]]
+
+# 4. Post-delete concurrent recreation preserves recreated file, restores earlier deletes, warns.
+inject_post_delete_recreate "$resume_dest/agents/openai.yaml" "concurrent policy"
+status=0
+./install.sh --non-interactive > "$t/log" 2>&1 || status=$?
+[[ $status != 0 ]]
+verify_publish_failure
+backup=$(sed -n 's/^.*Backup //p' "$t/log")
+grep -Fq "Rollback stopped for $resume_dest/agents/openai.yaml" "$t/log"
+grep -Fq "$backup" "$t/log"
+[[ $(cat "$resume_dest/agents/openai.yaml") = "concurrent policy" ]]
+cmp skills/agentkit-resume/SKILL.md "$resume_dest/SKILL.md"
+# Restore policy from backup to verify clean recovery.
+pol_id=$(awk -F '\t' -v p="$resume_dest/agents/openai.yaml" '$2==p {print $1}' "$backup/index.tsv")
+cp -p "$backup/$pol_id" "$resume_dest/agents/openai.yaml"
+
+# 5. Post-rename concurrent edit preserves edit, warns with recovery path, rolls back prior writes.
+printf 'agentkit-handoff\nagentkit-resume\n' > "$reg"
+echo "v2 body" >> skills/agentkit-handoff/SKILL.md
+echo "v2 body" >> skills/agentkit-resume/SKILL.md
+inject_post_rename_concurrent_edit "$resume_dest/SKILL.md" "external writer edit"
+status=0
+./install.sh --non-interactive > "$t/log" 2>&1 || status=$?
+[[ $status != 0 ]]
+verify_publish_failure
+backup=$(sed -n 's/^.*Backup //p' "$t/log")
+grep -Fq "Rollback stopped for $resume_dest/SKILL.md" "$t/log"
+grep -Fq "$backup" "$t/log"
+[[ $(cat "$resume_dest/SKILL.md") = "external writer edit" ]]
+cmp "$t/handoff-orig" "$handoff_dest/SKILL.md"
+echo "PASS pending rollback transactions, post-rename/post-delete recovery and conflict preservation"

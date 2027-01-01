@@ -71,11 +71,108 @@ MOCK
 }
 
 verify_publish_failure() {
-    rm "$TMPDIR/bin/mv"
+    rm -f "$TMPDIR/bin/mv" "$TMPDIR/bin/stat" "$TMPDIR/bin/rm" "$TMPDIR/renamed"
     [[ $(cat "$TMPDIR/injected") = "$FAIL_DESTINATION" ]]
     rm "$TMPDIR/injected"
-    unset FAIL_DESTINATION
+    unset FAIL_DESTINATION CONCURRENT_CONTENT
     [[ ! -e $HOME/.agentkit/.lock && ! -L $HOME/.agentkit/.lock ]]
+}
+
+# Succeed in renaming to FAIL_DESTINATION, then fail the very next stat on it.
+inject_post_rename_stat_failure() {
+    [[ $TMPDIR = /private/tmp/agentkit* && $HOME = "$TMPDIR/home" ]]
+    export FAIL_DESTINATION=$1
+    rm -f "$TMPDIR/renamed" "$TMPDIR/injected"
+    cat > "$TMPDIR/bin/mv" <<'MOCK'
+#!/bin/bash
+if [[ ${!#} = "$FAIL_DESTINATION" && ! -f $TMPDIR/renamed ]]; then
+    /bin/mv "$@" || exit $?
+    printf '%s\n' "$FAIL_DESTINATION" > "$TMPDIR/renamed"
+    exit 0
+fi
+exec /bin/mv "$@"
+MOCK
+    cat > "$TMPDIR/bin/stat" <<'MOCK'
+#!/bin/bash
+if [[ -f $TMPDIR/renamed && ! -f $TMPDIR/injected && ${!#} = "$FAIL_DESTINATION" ]]; then
+    printf '%s\n' "$FAIL_DESTINATION" > "$TMPDIR/injected"
+    exit 1
+fi
+exec /usr/bin/stat "$@"
+MOCK
+    chmod +x "$TMPDIR/bin/mv" "$TMPDIR/bin/stat"
+}
+
+# Rename to FAIL_DESTINATION on disk, then exit non-zero (post-rename error).
+inject_post_rename_error() {
+    [[ $TMPDIR = /private/tmp/agentkit* && $HOME = "$TMPDIR/home" ]]
+    export FAIL_DESTINATION=$1
+    rm -f "$TMPDIR/injected"
+    cat > "$TMPDIR/bin/mv" <<'MOCK'
+#!/bin/bash
+if [[ ${!#} = "$FAIL_DESTINATION" && ! -f $TMPDIR/injected ]]; then
+    /bin/mv "$@" || exit $?
+    printf '%s\n' "$FAIL_DESTINATION" > "$TMPDIR/injected"
+    exit 1
+fi
+exec /bin/mv "$@"
+MOCK
+    chmod +x "$TMPDIR/bin/mv"
+}
+
+# Rename to FAIL_DESTINATION, then mutate it as a concurrent writer before failing.
+inject_post_rename_concurrent_edit() {
+    [[ $TMPDIR = /private/tmp/agentkit* && $HOME = "$TMPDIR/home" ]]
+    export FAIL_DESTINATION=$1
+    export CONCURRENT_CONTENT=$2
+    rm -f "$TMPDIR/injected"
+    cat > "$TMPDIR/bin/mv" <<'MOCK'
+#!/bin/bash
+if [[ ${!#} = "$FAIL_DESTINATION" && ! -f $TMPDIR/injected ]]; then
+    /bin/mv "$@" || exit $?
+    printf '%s' "$CONCURRENT_CONTENT" > "$FAIL_DESTINATION"
+    printf '%s\n' "$FAIL_DESTINATION" > "$TMPDIR/injected"
+    exit 1
+fi
+exec /bin/mv "$@"
+MOCK
+    chmod +x "$TMPDIR/bin/mv"
+}
+
+# Unlink FAIL_DESTINATION on disk, then exit non-zero (post-delete error).
+inject_post_delete_failure() {
+    [[ $TMPDIR = /private/tmp/agentkit* && $HOME = "$TMPDIR/home" ]]
+    export FAIL_DESTINATION=$1
+    rm -f "$TMPDIR/injected"
+    cat > "$TMPDIR/bin/rm" <<'MOCK'
+#!/bin/bash
+if [[ ${!#} = "$FAIL_DESTINATION" && ! -f $TMPDIR/injected ]]; then
+    /bin/rm "$@" || exit $?
+    printf '%s\n' "$FAIL_DESTINATION" > "$TMPDIR/injected"
+    exit 1
+fi
+exec /bin/rm "$@"
+MOCK
+    chmod +x "$TMPDIR/bin/rm"
+}
+
+# Unlink FAIL_DESTINATION, then recreate it as a concurrent writer.
+inject_post_delete_recreate() {
+    [[ $TMPDIR = /private/tmp/agentkit* && $HOME = "$TMPDIR/home" ]]
+    export FAIL_DESTINATION=$1
+    export CONCURRENT_CONTENT=$2
+    rm -f "$TMPDIR/injected"
+    cat > "$TMPDIR/bin/rm" <<'MOCK'
+#!/bin/bash
+if [[ ${!#} = "$FAIL_DESTINATION" && ! -f $TMPDIR/injected ]]; then
+    /bin/rm "$@" || exit $?
+    printf '%s' "$CONCURRENT_CONTENT" > "$FAIL_DESTINATION"
+    printf '%s\n' "$FAIL_DESTINATION" > "$TMPDIR/injected"
+    exit 0
+fi
+exec /bin/rm "$@"
+MOCK
+    chmod +x "$TMPDIR/bin/rm"
 }
 
 # Compare each indexed copy with its restored file. The rollback snapshot

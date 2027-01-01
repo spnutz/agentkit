@@ -193,6 +193,21 @@ fail_manifest_write "$dest/alpha/SKILL.md" "$dest/beta/SKILL.md" "$dest/beta/age
 cmp "$m" "$t/v3"
 cmp "$dest/beta/SKILL.md" skills/beta/SKILL.md
 cmp "$dest/beta/agents/openai.yaml" "$t/expected-policy"
+# Also inject post-rename stat failure on manifest and post-delete failure on beta doc.
+before=$(snapshot_state --rollback "$HOME" "$r/config")
+inject_post_rename_stat_failure "$m"
+bad ./install.sh --non-interactive
+verify_publish_failure
+backup=$(sed -n 's/^.*Backup //p' "$t/log")
+verify_backup "$backup" "$dest/alpha/SKILL.md" "$dest/beta/SKILL.md" "$dest/beta/agents/openai.yaml" "$m"
+assert_state "$before" --rollback --exclude-backup "$backup" "$HOME" "$r/config"
+before=$(snapshot_state --rollback "$HOME" "$r/config")
+inject_post_delete_failure "$dest/beta/SKILL.md"
+bad ./install.sh --non-interactive
+verify_publish_failure
+backup=$(sed -n 's/^.*Backup //p' "$t/log")
+verify_backup "$backup" "$dest/alpha/SKILL.md" "$dest/beta/SKILL.md" "$dest/beta/agents/openai.yaml" "$m"
+assert_state "$before" --rollback --exclude-backup "$backup" "$HOME" "$r/config"
 assert_read_only "$b/scripts/doctor.sh" > "$t/log"
 i
 [[ ! -e $dest/beta/SKILL.md && ! -e $dest/beta/agents/openai.yaml ]]

@@ -207,6 +207,32 @@ for target in "$m" "$reg"; do
     verify_backup "$backup" "$m" "$reg"
     assert_state "$before" --rollback --exclude-backup "$backup" "$HOME" "$r/config"
 done
+# Post-rename stat failure on manifest and registry must revert the published write too.
+for target in "$m" "$reg"; do
+    before=$(snapshot_state --rollback "$HOME" "$r/config")
+    inject_post_rename_stat_failure "$target"
+    status=0
+    run_interactive $'2\nc\ny\n' || status=$?
+    [[ $status != 0 ]]
+    verify_publish_failure
+    cmp "$t/manifest-before" "$m"
+    cmp "$t/expected-reg" "$reg"
+    [[ ! -e $dest/agentkit-resume/SKILL.md && ! -e $dest/agentkit-resume/agents/openai.yaml ]]
+    backup=$(sed -n 's/^.*Backup //p' "$t/log")
+    verify_backup "$backup" "$m" "$reg"
+    assert_state "$before" --rollback --exclude-backup "$backup" "$HOME" "$r/config"
+done
+# Concurrent edit to registry after rename must be preserved while manifest and skills roll back.
+inject_post_rename_concurrent_edit "$reg" $'# concurrent registry edit\nagentkit-handoff\nzeta\n'
+status=0
+run_interactive $'2\nc\ny\n' || status=$?
+[[ $status != 0 ]]
+verify_publish_failure
+grep -Fq "Rollback stopped for $reg" "$t/log"
+grep -Fq '# concurrent registry edit' "$reg"
+cmp "$t/manifest-before" "$m"
+[[ ! -e $dest/agentkit-resume/SKILL.md && ! -e $dest/agentkit-resume/agents/openai.yaml ]]
+cp "$t/expected-reg" "$reg"
 echo "PASS manifest and registry rollback, backup integrity and transaction cleanup"
 
 # Machine branch switching: installed skill missing from another branch is clearly listed for removal

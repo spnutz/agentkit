@@ -18,6 +18,12 @@ hash() {
     [[ $result =~ ^[a-f0-9]{64}$ ]] || return 1
     printf %s "$result"
 }
+file_hash() {
+    local result
+    result=$(shasum -a 256 < "$1" | cut -d' ' -f1) || return 1
+    [[ $result =~ ^[a-f0-9]{64}$ ]] || return 1
+    printf %s "$result"
+}
 read_text() {
     local s
     s=$(cat "$1" && printf .) || return 1
@@ -164,48 +170,106 @@ unchanged() {
     load "$p" && [[ $present = "${existed[i]}" && $value = "${old[i]}" ]] &&
         [[ $present = 0 || $(identity "$p") = "${identities[i]}" ]]
 }
-# Never replace a file which appeared after a deletion. Stage the original
-# beside its destination and publish without clobbering a concurrent writer.
-rollback_one() {
-    local i=$1 p=${paths[$1]} stage
-    load "$p" || return 1
-    if [[ ${actions[i]} = DELETE ]]; then
-        [[ $present = 0 ]] || return 1
+rollback_warn() {
+    local p=$1
+    if [[ -n ${backup:-} ]]; then
+        warn "Rollback stopped for $p. Review concurrent edits, sibling rollback directories and $backup"
     else
-        [[ $present = 1 && $value = "${new[i]}" && $(identity "$p") = "${written[i]}" ]] || return 1
+        warn "Rollback stopped for $p. Review concurrent edits and sibling rollback directories"
     fi
+}
+rollback_restore_staged() {
+    local i=$1 p=$2 expected_staged=$3 expected_digest=$4 expected_identity=${5-} stage
     stage=$(mktemp -d "$p.rollback.XXXXXX") || return 1
     if [[ ${existed[i]} = 1 ]]; then
-        cp -p "$backup/$i" "$stage/original" &&
-            [[ $(read_text "$stage/original") = "${old[i]}." ]] || return 1
+        if ! cp -p "$backup/$i" "$stage/original" ||
+            [[ $(read_text "$stage/original") != "${old[i]}." ]]; then
+            rm -f "$stage/original"
+            rmdir "$stage" 2>/dev/null || :
+            return 1
+        fi
     fi
     if [[ ${actions[i]} != DELETE ]]; then
-        [[ $(identity "$p") = "${written[i]}" ]] && mv "$p" "$stage/output" || return 1
+        if [[ -n $expected_identity ]]; then
+            [[ $(identity "$p") = "$expected_identity" ]] && mv "$p" "$stage/output" || {
+                rm -f "$stage/original"
+                rmdir "$stage" 2>/dev/null || :
+                return 1
+            }
+        else
+            [[ $(stat -f '%d:%i:%Fm' "$p") = "$expected_staged" ]] && mv "$p" "$stage/output" || {
+                rm -f "$stage/original"
+                rmdir "$stage" 2>/dev/null || :
+                return 1
+            }
+        fi
         if ! load "$stage/output" || [[ $value != "${new[i]}" ||
-            $(stat -f '%d:%i:%Fm' "$stage/output") != "${written[i]%:*:*:*}" ]]; then
+            $(stat -f '%d:%i:%Fm' "$stage/output") != "$expected_staged" ]] ||
+            [[ -n $expected_digest && $(file_hash "$stage/output") != "$expected_digest" ]]; then
             mv -n "$stage/output" "$p"
             warn "Inspect $stage and $p"
             return 1
         fi
     fi
     if [[ ${existed[i]} = 1 ]]; then
-        safe "$p" && [[ ! -e $p ]] && mv -n "$stage/original" "$p" && [[ ! -e $stage/original ]] || return 1
+        safe "$p" && [[ ! -e $p && ! -L $p ]] && mv -n "$stage/original" "$p" && [[ ! -e $stage/original ]] || return 1
     fi
     rm -f "$stage/output" && rmdir "$stage"
+}
+# Never replace a file which appeared after a deletion. Stage the original
+# beside its destination and publish without clobbering a concurrent writer.
+rollback_one() {
+    local i=$1 p=${paths[$1]}
+    load "$p" || return 1
+    if [[ ${actions[i]} = DELETE ]]; then
+        [[ $present = 0 ]] || return 1
+        rollback_restore_staged "$i" "$p" "" "" ""
+    else
+        [[ $present = 1 && $value = "${new[i]}" && $(identity "$p") = "${written[i]}" ]] || return 1
+        rollback_restore_staged "$i" "$p" "${written[i]%:*:*:*}" "" "${written[i]}"
+    fi
+}
+# Revert an in-flight rename or deletion only if its staged identity and digest
+# prove it is our published file, or confirm the destination remained untouched.
+rollback_pending() {
+    local i=$1 p=${paths[$1]}
+    load "$p" || return 1
+    if [[ ${actions[i]} = DELETE ]]; then
+        if [[ $present = 1 && $value = "${old[i]}" && $(identity "$p") = "${identities[i]}" ]]; then
+            return 0
+        fi
+        [[ $present = 0 ]] || return 1
+        rollback_restore_staged "$i" "$p" "" "" ""
+    else
+        if [[ ${existed[i]} = 0 && $present = 0 ]]; then
+            return 0
+        fi
+        if [[ ${existed[i]} = 1 && $present = 1 && $value = "${old[i]}" && $(identity "$p") = "${identities[i]}" ]]; then
+            return 0
+        fi
+        [[ $present = 1 && -n $pending_staged && -n $pending_digest &&
+            $value = "${new[i]}" &&
+            $(stat -f '%d:%i:%Fm' "$p") = "$pending_staged" &&
+            $(file_hash "$p") = "$pending_digest" ]] || return 1
+        rollback_restore_staged "$i" "$p" "$pending_staged" "$pending_digest" ""
+    fi
 }
 cleanup() {
     local i
     trap - EXIT HUP INT TERM
     set +e
     [[ -z $tmp ]] || rm -f "$tmp"
+    if (( pending_i >= 0 )); then
+        rollback_pending "$pending_i" || rollback_warn "${paths[pending_i]}"
+    fi
     for ((i=done_count-1;i>=0;i--)); do
-        rollback_one "$i" || warn "Rollback stopped for ${paths[i]}. Review concurrent edits, sibling rollback directories and $backup"
+        rollback_one "$i" || rollback_warn "${paths[i]}"
     done
     rmdir "$lock"
 }
 apply_changes() {
-    local i p mode
-    tmp=; done_count=0; backup=
+    local i p mode staged staged_digest
+    tmp=; done_count=0; pending_i=-1; pending_staged=; pending_digest=; backup=
     mkdir -p "$base"
     mkdir "$lock" || { fail "Check active or stale lock $lock"; exit 1; }
     trap cleanup EXIT
@@ -220,7 +284,8 @@ apply_changes() {
                 echo "Backup $backup"
             fi
             cp -p "$p" "$backup/$i"
-            [[ $(read_text "$backup/$i") = "${old[i]}." ]] || { fail "Check backup $backup/$i"; exit 1; }
+            [[ $(read_text "$backup/$i") = "${old[i]}." && $(stat -f %Lp "$backup/$i") = "$(stat -f %Lp "$p")" ]] ||
+                { fail "Check backup $backup/$i"; exit 1; }
             printf '%s\t%s\n' "$i" "$p" >> "$backup/index.tsv"
         fi
     done
@@ -241,20 +306,35 @@ apply_changes() {
         fi
         unchanged || { fail "Destination changed $p"; exit 1; }
         if [[ ${actions[i]} = DELETE ]]; then
+            pending_i=$i
             rm "$p"
             [[ ! -e $p && ! -L $p ]] || { fail "File recreated. Review $p and $backup"; exit 1; }
+            done_count=$((i+1))
+            pending_i=-1
+            load "$p" && [[ $present = 0 ]] || { fail "Check $p and $backup"; exit 1; }
         else
             staged=$(stat -f '%d:%i:%Fm' "$tmp")
+            staged_digest=$(file_hash "$tmp")
+            [[ -n $staged && $staged_digest = "$(hash "${new[i]}")" ]] || { fail "Check staged file for $p"; exit 1; }
+            pending_i=$i
+            pending_staged=$staged
+            pending_digest=$staged_digest
             if [[ $present = 0 ]]; then mv -n "$tmp" "$p"; else mv "$tmp" "$p"; fi
             [[ ! -e $tmp ]] || { fail "Concurrent creation at $p"; exit 1; }
             tmp=
             written[i]=$(identity "$p")
             [[ ${written[i]%:*:*:*} = "$staged" ]] || { fail "Concurrent change at $p. Check $backup"; exit 1; }
+            done_count=$((i+1))
+            pending_i=-1
+            pending_staged=
+            pending_digest=
+            load "$p" && [[ $present = 1 && $value = "${new[i]}" ]] || { fail "Check $p and $backup"; exit 1; }
         fi
-        done_count=$((i+1))
-        load "$p" && [[ $value = "${new[i]}" ]] || { fail "Check $p and $backup"; exit 1; }
     done
     done_count=0
+    pending_i=-1
+    pending_staged=
+    pending_digest=
     pass "$op completed"
 }
 # Empty directories may remain after rollback or uninstall.
