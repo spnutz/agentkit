@@ -19,10 +19,17 @@ copy_installer_fixture() {
 # Rollback can replace files with new inodes. Read-only operations must preserve
 # identities as well as paths, modes and bytes. Sort independently of find order.
 snapshot_state() {
-    local format='%N %Lp' skip=${1:-}
-    if [[ $# = 0 ]]; then format='%N %Lp %i %Fm %Fc'; fi
-    find "$HOME" "$(dirname "$reg")" -path "$skip" -prune -o -exec stat -f "$format" {} + | LC_ALL=C sort || return 1
-    find "$HOME" "$(dirname "$reg")" -path "$skip" -prune -o -type f -exec shasum -a 256 {} + | LC_ALL=C sort || return 1
+    local format='%N %Lp %i %Fm %Fc' skip=
+    if [[ $1 = --rollback ]]; then
+        format='%N %Lp'
+        shift
+    fi
+    if [[ $1 = --exclude-backup ]]; then
+        skip=$2
+        shift 2
+    fi
+    find "$@" -path "$skip" -prune -o -exec stat -f "$format" {} + | LC_ALL=C sort || return 1
+    find "$@" -path "$skip" -prune -o -type f -exec shasum -a 256 {} + | LC_ALL=C sort || return 1
 }
 
 assert_state() {
@@ -33,6 +40,14 @@ assert_state() {
         diff -u <(printf '%s\n' "$expected") <(printf '%s\n' "$actual")
         exit 1
     fi
+}
+
+# Run from the fixture root so this also covers registry staging files.
+assert_read_only() {
+    local initial
+    initial=$(snapshot_state "$HOME" "$PWD/config")
+    "$@"
+    assert_state "$initial" "$HOME" "$PWD/config"
 }
 
 # Fail only the rename to the exact requested path. Record that the mock fired.
@@ -58,17 +73,20 @@ verify_publish_failure() {
     [[ ! -e $HOME/.agentkit/.lock && ! -L $HOME/.agentkit/.lock ]]
 }
 
-# Each attempt must retain exactly one new backup with both original files.
+# Compare each indexed copy with its restored file. The rollback snapshot
+# independently verifies those files against the pre-transaction digests.
 verify_backup() {
-    local dir=$1 manifest=$2 registry=$3 id path docs=0 selections=0
+    local dir=$1 id path
+    shift
     [[ $dir = "$HOME/.agentkit/backups/"* && -d $dir && ! -L $dir ]]
+    [[ -f $dir/index.tsv && ! -L $dir/index.tsv ]]
+    : > "$TMPDIR/backup-paths"
     while IFS=$'\t' read -r id path; do
         [[ $id =~ ^[0-9]+$ && -f $dir/$id && ! -L $dir/$id ]]
-        case "$path" in
-            "$manifest") cmp "$TMPDIR/manifest-before" "$dir/$id"; docs=$((docs+1)) ;;
-            "$registry") cmp "$TMPDIR/expected-reg" "$dir/$id"; selections=$((selections+1)) ;;
-            *) echo "Unexpected backup path: $path" >&2; exit 1 ;;
-        esac
+        printf '%s\n' "$path" >> "$TMPDIR/backup-paths"
+        cmp "$path" "$dir/$id"
     done < "$dir/index.tsv"
-    [[ $docs = 1 && $selections = 1 && $(find "$dir" -mindepth 1 | wc -l) -eq 3 ]]
+    printf '%s\n' "$@" | LC_ALL=C sort > "$TMPDIR/expected-paths"
+    LC_ALL=C sort "$TMPDIR/backup-paths" | cmp "$TMPDIR/expected-paths" -
+    [[ $(find "$dir" -mindepth 1 | wc -l) -eq $(($#+1)) ]]
 }

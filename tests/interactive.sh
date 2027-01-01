@@ -65,26 +65,26 @@ status_is 2 ./scripts/doctor.sh --help
 echo "PASS help and invalid CLI arguments"
 
 # 12. Non-TTY Behavior (fail-closed, no hang, no mutation)
-s=$(snapshot_state)
+s=$(snapshot_state "$HOME" "$r/config")
 status_is 1 ./install.sh < /dev/null
 grep -q 'Interactive terminal required' "$t/log"
-assert_state "$s"
+assert_state "$s" "$HOME" "$r/config"
 echo "PASS non-TTY fail-closed"
 
 # 11. Dry-run without TTY or file mutation
 status_is 0 ./install.sh --dry-run < /dev/null
 grep -q "^CREATE $HOME/.codex/AGENTS.md" "$t/log"
-assert_state "$s"
+assert_state "$s" "$HOME" "$r/config"
 status_is 0 ./install.sh --non-interactive --dry-run < /dev/null
-assert_state "$s"
+assert_state "$s" "$HOME" "$r/config"
 status_is 0 ./install.sh --dry-run --non-interactive < /dev/null
-assert_state "$s"
+assert_state "$s" "$HOME" "$r/config"
 echo "PASS dry-run without mutation"
 
 # 1, 5, 6. Interactive Discovery (including invalid skill warning), Invalid Input, Cancel (q and EOF)
 mkdir -p "$r/skills/BadDir" "$r/skills/broken-skill"
 printf 'not valid front matter\n' > "$r/skills/broken-skill/SKILL.md"
-s=$(snapshot_state)
+s=$(snapshot_state "$HOME" "$r/config")
 run_interactive $'0\n99\nabc\n1 bad\n\nq\n'
 grep -q 'Skipping invalid skill directory skills/BadDir' "$t/log"
 grep -q 'Skipping invalid skill skills/broken-skill' "$t/log"
@@ -94,24 +94,24 @@ grep -q '2\. agentkit-resume' "$t/log"
 grep -q 'Read the latest AgentKit handoff' "$t/log"
 grep -q 'Invalid selection' "$t/log"
 grep -q 'Installation cancelled' "$t/log"
-assert_state "$s"
+assert_state "$s" "$HOME" "$r/config"
 # EOF at selection prompt cancels without mutation
 run_interactive ''
 grep -q 'Installation cancelled' "$t/log"
-assert_state "$s"
+assert_state "$s" "$HOME" "$r/config"
 rm -rf "$r/skills/BadDir" "$r/skills/broken-skill"
 echo "PASS discovery, invalid input and cancel"
 
 # 7. Confirmation Declined (default Enter = No, and explicit n)
-s=$(snapshot_state)
+s=$(snapshot_state "$HOME" "$r/config")
 run_interactive $'1\nc\n\n'
 grep -q 'Apply these changes? \[y/N\]:' "$t/log"
 grep -q 'Skills to install: agentkit-handoff' "$t/log"
 grep -q 'Installation cancelled' "$t/log"
-assert_state "$s"
+assert_state "$s" "$HOME" "$r/config"
 run_interactive $'1\nc\nn\n'
 grep -q 'Installation cancelled' "$t/log"
-assert_state "$s"
+assert_state "$s" "$HOME" "$r/config"
 echo "PASS confirmation declined (default No and n)"
 
 # 15. Unowned skill preservation setup (personal skill outside AgentKit ownership)
@@ -129,7 +129,7 @@ cmp "$r/skills/agentkit-handoff/SKILL.md" "$dest/agentkit-handoff/SKILL.md"
 printf '# One skill directory name per line.\nagentkit-handoff\n' > "$t/expected-reg"
 cmp "$t/expected-reg" "$reg"
 grep -q 'my personal skill' "$dest/personal/SKILL.md"
-./scripts/doctor.sh > "$t/log"
+assert_read_only ./scripts/doctor.sh > "$t/log"
 grep -q '^Summary: .*0 failures' "$t/log"
 assert_absent 'review drift' "$t/log"
 grep -q 'Registry validated (1 skills)' "$t/log"
@@ -138,9 +138,9 @@ echo "PASS select/deselect, select all/deselect all, persistence and doctor"
 # 2, 16. Existing Selection Defaults & Repeated Installation (preserves comments when unchanged)
 printf '# Custom user comment\nagentkit-handoff\n' > "$reg"
 cp "$reg" "$t/reg-with-comment"
-s=$(snapshot_state)
+s=$(snapshot_state "$HOME" "$r/config")
 run_interactive $'c\n'
-assert_state "$s"
+assert_state "$s" "$HOME" "$r/config"
 grep -q '\[x\] 1\. agentkit-handoff (installed)' "$t/log"
 grep -q '\[ \] 2\. agentkit-resume' "$t/log"
 grep -q 'No changes to apply.' "$t/log"
@@ -175,12 +175,12 @@ echo "PASS existing v3 add and remove skills"
 # 15 (cont). Unowned destination conflict blocks interactive install without modifying registry
 mkdir -p "$dest/agentkit-resume"
 printf 'unowned user draft\n' > "$dest/agentkit-resume/SKILL.md"
-s=$(snapshot_state)
+s=$(snapshot_state "$HOME" "$r/config")
 status=0
 run_interactive $'2\nc\ny\n' || status=$?
 [[ $status = 1 ]]
 grep -q 'Review existing skill directory' "$t/log"
-assert_state "$s"
+assert_state "$s" "$HOME" "$r/config"
 grep -q 'unowned user draft' "$dest/agentkit-resume/SKILL.md"
 rm "$dest/agentkit-resume/SKILL.md"
 echo "PASS unowned skill conflict protection"
@@ -188,7 +188,7 @@ echo "PASS unowned skill conflict protection"
 # 9. Pre-existing empty skill directories make leftover staging paths visible.
 cp "$m" "$t/manifest-before"
 for target in "$m" "$reg"; do
-    before=$(snapshot_state "")
+    before=$(snapshot_state --rollback "$HOME" "$r/config")
     inject_publish_failure "$target"
     status=0
     run_interactive $'2\nc\ny\n' || status=$?
@@ -199,7 +199,7 @@ for target in "$m" "$reg"; do
     [[ ! -e $dest/agentkit-resume/SKILL.md && ! -e $dest/agentkit-resume/agents/openai.yaml ]]
     backup=$(sed -n 's/^.*Backup //p' "$t/log")
     verify_backup "$backup" "$m" "$reg"
-    assert_state "$before" "$backup"
+    assert_state "$before" --rollback --exclude-backup "$backup" "$HOME" "$r/config"
 done
 echo "PASS manifest and registry rollback, backup integrity and transaction cleanup"
 
@@ -232,7 +232,7 @@ cmp "$r/skills/agentkit-resume/SKILL.md" "$dest/agentkit-resume/SKILL.md"
 printf '# One skill directory name per line.\nagentkit-handoff\nagentkit-resume\n' > "$t/expected-reg"
 cmp "$t/expected-reg" "$reg"
 grep -q 'my personal skill' "$dest/personal/SKILL.md"
-./scripts/doctor.sh > "$t/log"
+assert_read_only ./scripts/doctor.sh > "$t/log"
 grep -q '^Summary: .*0 failures' "$t/log"
 assert_absent 'review drift' "$t/log"
 grep -q 'Registry validated (2 skills)' "$t/log"

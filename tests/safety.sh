@@ -9,6 +9,8 @@ if [[ ${1:-} != isolated ]]; then
 fi
 t=$2
 [[ $t = /private/tmp/agentkit-safety.* && $HOME = "$t/home" && ! -e $HOME ]]
+trap 'echo "Failure at $LINENO"; tail "$t/log"' ERR
+: > "$t/log"
 mkdir "$HOME" "$t/bin" "$t/machine" "$t/clean"
 cd "$(dirname "$0")/.."
 source tests/helpers.bash
@@ -17,24 +19,31 @@ source tests/helpers.bash
 copy_installer_fixture "$t/machine"
 cd "$t/machine"
 git init -qb machine/example
-reg=config/skills.conf
-printf '# machine selection\naaa-local\n' > "$reg"
+printf '# machine selection\naaa-local\n' > config/skills.conf
 mkdir skills/aaa-local
 printf '%s\n' --- 'name: aaa-local' 'description: Local fixture' --- body > skills/aaa-local/SKILL.md
-before=$(snapshot_state)
+before=$(snapshot_state "$HOME" "$PWD/config")
 copy_installer_fixture "$t/clean"
-assert_state "$before"
+assert_state "$before" "$HOME" "$PWD/config"
 [[ ! -e $t/clean/skills/aaa-local ]]
 printf '# One skill directory name per line. No skills enabled by default.\n' | cmp - "$t/clean/config/skills.conf"
-echo "PASS machine registry and discovery isolation"
 
 cd "$t/clean"
 git init -qb main
 ln -s /usr/bin/true "$t/bin/codex"
-printf 'agentkit-resume\n' > "$reg"
-before=$(snapshot_state)
+before=$(snapshot_state "$HOME" "$PWD/config")
+printf 'q\n' | env AGENTKIT_FORCE_INTERACTIVE=1 ./install.sh > "$t/log" 2>&1
+grep -Fq '[ ] 1. agentkit-handoff' "$t/log"
+grep -Fq '[ ] 2. agentkit-resume' "$t/log"
+grep -q 'Installation cancelled' "$t/log"
+assert_absent 'aaa-local' "$t/log"
+assert_state "$before" "$HOME" "$PWD/config"
+echo "PASS machine registry and discovery isolation"
+
+printf 'agentkit-resume\n' > config/skills.conf
+before=$(snapshot_state "$HOME" "$PWD/config")
 ./install.sh --dry-run > "$t/log"
 grep -Fqx "CREATE $HOME/.agents/skills/agentkit-resume/SKILL.md" "$t/log"
 assert_absent 'aaa-local|agentkit-handoff/SKILL.md' "$t/log"
-assert_state "$before"
+assert_state "$before" "$HOME" "$PWD/config"
 echo "PASS selected skill preview without registry or runtime writes"
