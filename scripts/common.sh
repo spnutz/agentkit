@@ -362,6 +362,13 @@ revalidate_plan_inputs() {
             fail "Stale plan: config/skills.conf changed before apply"
             return 1
         fi
+        load "$root/config/skill-policies.conf" || { fail "Stale plan: inspect config/skill-policies.conf"; return 1; }
+        if [[ $present != "$orig_policies_present" ]] ||
+            [[ $orig_policies_present = 1 && ( $value != "$orig_policies_bytes" ||
+                $(identity "$root/config/skill-policies.conf") != "$orig_policies_identity" ) ]]; then
+            fail "Stale plan: config/skill-policies.conf changed before apply"
+            return 1
+        fi
         read_git_provenance || return 1
         if [[ $git_branch != "$branch" || $git_rev != "$rev" ]]; then
             fail "Stale plan: Git provenance changed ($branch $rev -> $git_branch $git_rev)"
@@ -557,6 +564,60 @@ load_registry() {
     done <<< "$registry"
     return 0
 }
+load_skill_policies() {
+    local raw line name pol extra idx
+    policy_names=(); policy_values=(); policy_count=0
+    orig_policies_present=0; orig_policies_bytes=; orig_policies_identity=
+    load "$root/config/skill-policies.conf" || { fail "Restore regular config/skill-policies.conf"; return 1; }
+    if [[ $present = 0 ]]; then return 0; fi
+    raw=$value
+    orig_policies_present=1
+    orig_policies_bytes=$raw
+    orig_policies_identity=$(identity "$root/config/skill-policies.conf") || { fail "Inspect config/skill-policies.conf"; return 1; }
+    while IFS= read -r line; do
+        line=${line%$'\r'}
+        [[ $line =~ ^[[:space:]]*(#.*)?$ ]] && continue
+        name=; pol=; extra=
+        read -r name pol extra <<< "$line"
+        if [[ -z $name || -z $pol || -n $extra ||
+            ! $name =~ $skill_pattern || ${#name} -gt $skill_limit ||
+            ( $pol != manual && $pol != native ) ]]; then
+            fail "Invalid entry in config/skill-policies.conf: $line"
+            return 1
+        fi
+        for ((idx=0; idx<policy_count; idx++)); do
+            if [[ ${policy_names[idx]} = "$name" ]]; then
+                fail "Duplicate skill in config/skill-policies.conf: $name"
+                return 1
+            fi
+        done
+        if [[ ( $name = agentkit-handoff || $name = agentkit-resume ) && $pol != manual ]]; then
+            fail "Protected skill $name must use manual invocation policy"
+            return 1
+        fi
+        policy_names[policy_count]=$name
+        policy_values[policy_count]=$pol
+        policy_count=$((policy_count+1))
+    done <<< "$raw"
+    return 0
+}
+skill_policy_for() {
+    local target=$1 idx
+    for ((idx=0; idx<policy_count; idx++)); do
+        if [[ ${policy_names[idx]} = "$target" ]]; then
+            printf %s "${policy_values[idx]}"
+            return 0
+        fi
+    done
+    printf 'manual'
+}
+render_openai_policy() {
+    case $1 in
+        manual) printf 'policy:\n  allow_implicit_invocation: false\n.' ;;
+        native) printf 'policy:\n  allow_implicit_invocation: true\n.' ;;
+        *) return 1 ;;
+    esac
+}
 prepare_skills() {
     local name dir installed_sorted
     chosen=; skill_count=0; skill_docs=()
@@ -600,8 +661,7 @@ prepare_skills() {
     return 0
 }
 plan_skills() {
-    local name key path doc policy enabled idx=0 installed_sorted
-    policy=$'policy:\n  allow_implicit_invocation: false\n'
+    local name key path doc pol_mode policy enabled idx=0 installed_sorted
     for name in $chosen; do
         key=skills/$name
         path=$HOME/.agents/$key
@@ -613,6 +673,9 @@ plan_skills() {
         fi
         doc=${skill_docs[idx]}
         idx=$((idx+1))
+        pol_mode=$(skill_policy_for "$name")
+        policy=$(render_openai_policy "$pol_mode") || { fail "Invalid invocation policy for $name"; return; }
+        policy=${policy%.}
         # Publish the invocation policy first and remove it last.
         plan_file "$key/agents/openai.yaml" "$path/agents/openai.yaml" 1 "$policy"
         plan_file "$key/SKILL.md" "$path/SKILL.md" 1 "$doc"
@@ -796,6 +859,7 @@ run() {
         validate_skill_root || exit 1
         orig_skills_listing=$(ls -A "$root/skills" | LC_ALL=C sort) || { fail "Inspect skills directory $root/skills"; exit 1; }
         load_registry || exit 1
+        load_skill_policies || exit 1
     fi
     if [[ $interactive = 1 && $source_ok = 1 ]]; then
         prompt_skill_selection || exit 1

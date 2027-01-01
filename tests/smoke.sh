@@ -228,6 +228,70 @@ bad ./install.sh --non-interactive
 rm "$dest/beta/agents/.personal"
 i
 cmp skills/beta/SKILL.md "$dest/beta/SKILL.md"
+# PR 6: Per-skill invocation policies (defaults, mixed, policy-only update,
+# rollback, no-op, duplicates, invalid values, protected skills, conflicts).
+pol_conf=config/skill-policies.conf
+printf 'policy:\n  allow_implicit_invocation: false\n' > "$t/manual-policy"
+printf 'policy:\n  allow_implicit_invocation: true\n' > "$t/native-policy"
+# Absent policy file defaults all skills to manual.
+cmp "$t/manual-policy" "$dest/alpha/agents/openai.yaml"
+cmp "$t/manual-policy" "$dest/beta/agents/openai.yaml"
+# Mixed policies: alpha manual (explicit), beta native.
+printf '# mixed policies\r\nalpha manual\r\nbeta native\r\n' > "$pol_conf"
+assert_read_only i --dry-run
+grep -Fqx "UNCHANGED $dest/alpha/agents/openai.yaml" "$t/log"
+grep -Fqx "UNCHANGED $dest/beta/SKILL.md" "$t/log"
+grep -Fqx "UPDATE $dest/beta/agents/openai.yaml" "$t/log"
+i
+cmp "$t/manual-policy" "$dest/alpha/agents/openai.yaml"
+cmp "$t/native-policy" "$dest/beta/agents/openai.yaml"
+# Repeat install with unchanged mixed policies is a strict no-op.
+pol_steady=$(snapshot_state "$HOME" config)
+i
+grep -q 'install changes: 0' "$t/log"
+assert_state "$pol_steady" "$HOME" config
+# Policy-only update (native -> manual) rollback restores native policy.
+printf 'alpha manual\nbeta manual\n' > "$pol_conf"
+before=$(snapshot_state --rollback "$HOME" "$r/config")
+inject_publish_failure "$m"
+bad ./install.sh --non-interactive
+verify_publish_failure
+backup=$(sed -n 's/^.*Backup //p' "$t/log")
+verify_backup "$backup" "$dest/beta/agents/openai.yaml" "$m"
+assert_state "$before" --rollback --exclude-backup "$backup" "$HOME" "$r/config"
+cmp "$t/native-policy" "$dest/beta/agents/openai.yaml"
+# Conflict on installed native policy blocks install, doctor and uninstall.
+cp "$dest/beta/agents/openai.yaml" "$t/beta-pol-save"
+echo "edited: true" >> "$dest/beta/agents/openai.yaml"
+bad ./install.sh --non-interactive
+assert_read_only bad "$b/scripts/doctor.sh"
+bad ./uninstall.sh
+cp "$t/beta-pol-save" "$dest/beta/agents/openai.yaml"
+# Apply policy-only update cleanly (beta -> manual).
+i
+grep -Fqx "UNCHANGED $dest/beta/SKILL.md" "$t/log"
+grep -Fqx "UPDATE $dest/beta/agents/openai.yaml" "$t/log"
+cmp "$t/manual-policy" "$dest/beta/agents/openai.yaml"
+# Invalid entries, duplicates, protected skills and symlinks fail closed.
+pol_guard=$(snapshot_state "$HOME")
+for bad_pol in \
+    $'alpha manual\nalpha native' \
+    $'alpha auto' \
+    $'alpha' \
+    $'alpha manual extra' \
+    $'BadName manual' \
+    $'agentkit-handoff native' \
+    $'agentkit-resume native'; do
+    printf '%s\n' "$bad_pol" > "$pol_conf"
+    bad ./install.sh --non-interactive
+    assert_state "$pol_guard" "$HOME"
+done
+mv "$pol_conf" "$t/pol-save"
+ln -s "$t/pol-save" "$pol_conf"
+bad ./install.sh --non-interactive
+assert_state "$pol_guard" "$HOME"
+rm "$pol_conf"
+echo "PASS per-skill invocation policies, updates, validation, conflicts, rollback and no-op"
 rm "$reg"
 assert_read_only "$b/scripts/doctor.sh" > "$t/log"
 assert_read_only bad ./scripts/doctor.sh

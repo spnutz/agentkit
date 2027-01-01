@@ -22,7 +22,8 @@ flowchart LR
 | Source | Role |
 | --- | --- |
 | config/skills.conf | Enabled skill names for this checkout |
-| skills/README.md | Skill source layout |
+| config/skill-policies.conf | Per-skill invocation policies (`manual` or `native`) |
+| skills/README.md | Skill source layout and policy guide |
 | README.md | Operation and recovery guide |
 | .gitignore | Local artifacts and common private files |
 | install.sh | Plan or apply the current checkout |
@@ -152,10 +153,12 @@ this format. An invalid selection blocks installation.
 Only SKILL.md is copied. Additional source files are ignored.
 
 Run `./install.sh` in a terminal to select skills interactively (which previews the plan, asks for confirmation, installs selected skills and updates `config/skills.conf`), or edit `config/skills.conf` manually and run `./install.sh --dry-run` followed by `./install.sh --non-interactive`.
-Each selected skill gets two managed files under `~/.agents/skills/<name>/`:
+Each selected skill gets managed files under `~/.agents/skills/<name>/`:
 
 - `SKILL.md` is a snapshot of the selected source.
-- `agents/openai.yaml` is generated with `policy.allow_implicit_invocation: false`.
+- `agents/openai.yaml` is rendered from `config/skill-policies.conf`: `policy.allow_implicit_invocation: false` for `manual` (default for all existing and new skills) or `policy.allow_implicit_invocation: true` for `native`.
+
+Keep selection (`config/skills.conf`) separate from invocation policies (`config/skill-policies.conf`). Each non-comment line in `config/skill-policies.conf` has `<skill-name> <manual|native>`. Duplicate or invalid entries block installation. `agentkit-handoff` and `agentkit-resume` are protected and must remain `manual`. Keep explicit invocation guidance in shared `manual` skills across CLIs with differing metadata support, and verify native CLI behavior separately from generated files. AgentKit follows the principle **standardize at import, validate at installation**.
 
 AgentKit writes the policy before publishing the skill and removes it last.
 If neither CLI is available, install checks any existing managed files and

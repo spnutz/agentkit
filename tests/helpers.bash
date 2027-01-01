@@ -19,6 +19,9 @@ copy_installer_fixture() {
     mkdir "$target/config" "$target/skills"
     cp -R skills/agentkit-handoff skills/agentkit-resume "$target/skills/"
     printf '# One skill directory name per line. No skills enabled by default.\n' > "$target/config/skills.conf"
+    if [[ -f config/skill-policies.conf ]]; then
+        cp config/skill-policies.conf "$target/config/skill-policies.conf"
+    fi
 }
 
 # Rollback can replace files with new inodes. Read-only operations must preserve

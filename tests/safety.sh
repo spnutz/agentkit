@@ -392,6 +392,12 @@ run_stale_case 'Stale plan: config/skills.conf changed' \
     "printf '# edited under lock\nagentkit-handoff\n' > \"$PWD/$reg\"" \
     "cp \"$t/reg-save\" \"$reg\""
 
+# 1b. Stale invocation policy file
+cp config/skill-policies.conf "$t/pol-save"
+run_stale_case 'Stale plan: config/skill-policies.conf changed' \
+    "printf 'agentkit-handoff manual\nagentkit-resume manual\n# drifted\n' > \"$PWD/config/skill-policies.conf\"" \
+    "cp \"$t/pol-save\" config/skill-policies.conf"
+
 # 2. Stale source file
 cp shared/rules/git.md "$t/git-rule-save"
 run_stale_case 'Stale plan: source changed' \
