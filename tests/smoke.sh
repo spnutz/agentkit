@@ -15,7 +15,7 @@ cd "$(dirname "$0")/.."
 r="$t/source repo"
 mkdir "$r"
 source tests/helpers.bash
-cp -R shared scripts codex agy *.sh "$r/"
+cp -R shared scripts codex agy claude *.sh "$r/"
 cd "$r"
 # A machine branch can have real skills enabled, including the fixture names.
 reg=config/skills.conf
@@ -367,7 +367,7 @@ printf '%s\n' "$t/other/.git" > "$wt/gitdir"
 echo ../.. > "$wt/commondir"
 echo 'ref: refs/heads/machine/test' > "$wt/HEAD"
 git -C "$t/other" worktree list --porcelain | grep -F "$t/other"
-cp -R config skills shared scripts codex agy *.sh "$t/other/"
+cp -R config skills shared scripts codex agy claude *.sh "$t/other/"
 check=$(snapshot_state "$HOME" "$t/other/config")
 (cd "$t/other"; ./install.sh --dry-run > "$t/log")
 assert_state "$check" "$HOME" "$t/other/config"

@@ -252,7 +252,7 @@ record() {
 }
 default_mode_for_key() {
     case $1 in
-        codex|agy) printf '-' ;;
+        codex|agy|claude) printf '-' ;;
         scripts/doctor.sh|"$handoff_helper") printf '700' ;;
         *) printf '600' ;;
     esac
@@ -277,30 +277,40 @@ plan_file() {
         fi
         [[ $stored = "$path" && $digest =~ ^[a-f0-9]{64}$ && $created =~ ^[01]$ && $sep =~ ^[012]$ ]] ||
             { fail "Check manifest or HOME for $key"; return; }
-        if [[ $key = codex || $key = agy ]]; then
+        if [[ $key = codex || $key = agy || $key = claude ]]; then
             [[ $rec_mode = - ]] || { fail "Invalid mode for $key"; return; }
         else
             [[ $rec_mode = 600 || $rec_mode = 700 ]] || { fail "Invalid mode for $key"; return; }
         fi
-    elif [[ $enabled = 0 ]]; then echo "SKIP $key"; return
+    elif [[ $enabled = 0 || $enabled = 2 ]]; then echo "SKIP $key"; return
     elif [[ $op = uninstall ]]; then
-        if [[ $key = codex || $key = agy ]]; then
+        if [[ $key = codex || $key = agy || $key = claude ]]; then
             load "$path" && [[ $value != *agentkit:* ]] || fail "Cannot verify unmanaged $path. Review ownership before removal"
         fi
         return
     fi
-    if [[ $key = codex || $key = agy ]]; then
+    if [[ $key = codex || $key = agy || $key = claude ]]; then
         [[ ( $created = 0 || $sep = 0 ) && ( -z $line || $prefix_hash =~ ^[a-f0-9]{64}$ ) ]] || { fail "Invalid ownership for $key"; return; }
     elif [[ -n $line && ( $created != 1 || $sep != 0 || $prefix_hash != - ) ]]; then
         fail "Restore snapshot ownership for $key"; return
     fi
-    if [[ $key = shared/* || $key = scripts/* || $key = skills/* ]]; then
+    if [[ $key = shared/* || $key = scripts/* || $key = skills/* || $key = claude-skills/* ]]; then
         inspect_file "$path" || { fail "Inspect unsafe or unreadable destination $path"; return; }
         dst_present=$present; dst_id=$f_id; dst_digest=$f_digest; dst_mode=$f_mode
         if [[ -n $line && $dst_present = 0 ]]; then fail "Restore missing managed file $path"; return; fi
         if [[ -n $line ]]; then
             [[ $dst_digest = "$digest" ]] || { fail "Review modified snapshot $path"; return; }
         elif [[ $dst_present = 1 ]]; then fail "Unowned file $path"; return
+        fi
+        if [[ $op != uninstall && $enabled = 2 ]]; then
+            if [[ $op = doctor && $dst_present = 1 && $rec_mode != - && $dst_mode != "$rec_mode" ]]; then
+                warn "Missing execute permission or wrong mode on $path (expected $rec_mode)"
+                doctor_drift=1
+            else
+                echo "SKIP $key"
+            fi
+            if [[ -n $line ]]; then record "$digest" "$rec_mode"; fi
+            return
         fi
         if [[ $op = uninstall || $enabled = 0 ]]; then
             queue "$path" DELETE "" "$rec_mode" "" "$dst_present" "$dst_id" "$dst_digest" "$dst_mode"
@@ -377,7 +387,11 @@ plan_file() {
         fi
     fi
     if [[ -z $line ]]; then prefix_hash=$(hash "$before"); fi
-    if [[ $key = codex ]]; then part=$codex_part; else part=$agy_part; fi
+    case $key in
+        codex) part=$codex_part ;;
+        agy) part=$agy_part ;;
+        claude) part=$claude_part ;;
+    esac
     data="$start"$'\n'"$shared$part"$'\n'"$end"
     [[ $shared$part != *agentkit:* ]] || { fail "Remove reserved markers from source"; return; }
     if (( ${#data} > 4096 )); then warn "Long instructions for $key"; fi
@@ -554,9 +568,15 @@ revalidate_plan_inputs() {
         fail "Stale plan: review Codex global override"
         return 1
     fi
-    for name in $skills_to_install; do
+    for name in $shared_skills_to_install; do
         if ! available_skill_dir "$HOME/.agents/skills/$name"; then
             fail "Stale plan: destination changed for skill $name"
+            return 1
+        fi
+    done
+    for name in $claude_skills_to_install; do
+        if ! available_skill_dir "$claude_dir/skills/$name"; then
+            fail "Stale plan: destination changed for Claude skill $name"
             return 1
         fi
     done
@@ -807,6 +827,7 @@ valid_skill_doc() {
             key=$0
             sub(/:.*/, "", key)
             if (seen[key]++) {bad=1; next}
+            if (key=="disable-model-invocation") {bad=1; next}
             extra=(key!="name" && key!="description")
             if (key=="name" && $0!="name: " name) {bad=1; next}
             if (key=="description") {
@@ -896,10 +917,77 @@ render_openai_policy() {
         *) return 1 ;;
     esac
 }
+render_claude_skill_doc() {
+    local doc=$1 pol=$2 rest line out= inserted=0
+    case $pol in
+        native)
+            printf '%s.' "$doc"
+            return 0
+            ;;
+        manual)
+            rest=$doc
+            [[ $rest = ---$'\n'* ]] || return 1
+            out="---"$'\n'
+            rest=${rest#---$'\n'}
+            while [[ $rest = *$'\n'* ]]; do
+                line=${rest%%$'\n'*}
+                rest=${rest#*$'\n'}
+                if [[ $line = '---' ]]; then
+                    out+="disable-model-invocation: true"$'\n'"---"$'\n'"$rest"
+                    inserted=1
+                    break
+                fi
+                out+="$line"$'\n'
+            done
+            [[ $inserted = 1 ]] || return 1
+            printf '%s.' "$out"
+            return 0
+            ;;
+        *)
+            return 1
+            ;;
+    esac
+}
+reconcile_skill_root_prune() {
+    local prefix=$1 name=$2 active_rels=$3 extra_keys ek rel case_rc
+    reconciled_prune_list=
+    extra_keys=$(manifest_skill_extra_keys "$prefix" "$name") ||
+        { fail "Cannot read manifest entries for $prefix/$name"; return 1; }
+    if [[ -n $extra_keys ]]; then
+        while IFS= read -r ek; do
+            [[ -n $ek ]] || continue
+            rel=${ek#"$prefix"/"$name"/}
+            if [[ $'\n'"$active_rels" = *$'\n'"$rel"$'\n'* ]]; then
+                continue
+            fi
+            # Reject case-insensitive collision with an active source path (unsafe on APFS).
+            if [[ -n $active_rels ]]; then
+                case_rc=0
+                printf %s "$active_rels" | TARGET_REL=$rel awk '
+                    BEGIN {t = tolower(ENVIRON["TARGET_REL"]); found = 0}
+                    tolower($0) == t {found = 1}
+                    END {exit (found ? 10 : 0)}' || case_rc=$?
+                if [[ $case_rc = 10 ]]; then
+                    fail "Case collision in $prefix/$name between installed $rel and source bundle"
+                    return 1
+                elif [[ $case_rc != 0 ]]; then
+                    fail "Cannot check case collisions for $prefix/$name"
+                    return 1
+                fi
+            fi
+            prune_resources[prune_resource_count]=$ek
+            prune_resource_count=$((prune_resource_count+1))
+            reconciled_prune_list+="$ek"$'\n'
+        done <<< "$extra_keys"
+    fi
+    return 0
+}
 prepare_skills() {
-    local name dir installed_sorted rel mode ek active_rels entries_with_meta extra_keys prune_list case_rc
-    chosen=; skill_count=0; skill_docs=(); skill_bundle_entries=(); skill_prune_keys=()
-    skills_to_install=; skills_to_remove=; prune_candidates=
+    local name dir installed_sorted rel mode active_rels entries_with_meta
+    chosen=; skill_count=0; skill_docs=(); skill_bundle_entries=()
+    skill_shared_prune_keys=(); skill_claude_prune_keys=()
+    skills_to_install=; shared_skills_to_install=; claude_skills_to_install=
+    skills_to_remove=; prune_candidates=
     prune_resources=(); prune_resource_count=0; orig_bundle_inventory=
     if [[ $source_ok = 0 ]]; then return 0; fi
     if [[ $selection_override = 1 ]]; then
@@ -936,40 +1024,17 @@ prepare_skills() {
             done <<< "$scanned_bundle_entries"
         fi
         skill_bundle_entries[skill_count]=$entries_with_meta
-        prune_list=
-        # Reconcile previously managed resources for an already-installed skill.
-        if [[ " $installed_skills " = *" $name "* ]]; then
-            extra_keys=$(manifest_skill_extra_keys "$name") ||
-                { fail "Cannot read manifest entries for skills/$name"; return 1; }
-            if [[ -n $extra_keys ]]; then
-                while IFS= read -r ek; do
-                    [[ -n $ek ]] || continue
-                    rel=${ek#skills/"$name"/}
-                    if [[ $'\n'"$active_rels" = *$'\n'"$rel"$'\n'* ]]; then
-                        continue
-                    fi
-                    # Reject case-insensitive collision with an active source path (unsafe on APFS).
-                    if [[ -n $active_rels ]]; then
-                        case_rc=0
-                        printf %s "$active_rels" | TARGET_REL=$rel awk '
-                            BEGIN {t = tolower(ENVIRON["TARGET_REL"]); found = 0}
-                            tolower($0) == t {found = 1}
-                            END {exit (found ? 10 : 0)}' || case_rc=$?
-                        if [[ $case_rc = 10 ]]; then
-                            fail "Case collision in skills/$name between installed $rel and source bundle"
-                            return 1
-                        elif [[ $case_rc != 0 ]]; then
-                            fail "Cannot check case collisions for skills/$name"
-                            return 1
-                        fi
-                    fi
-                    prune_resources[prune_resource_count]=$ek
-                    prune_resource_count=$((prune_resource_count+1))
-                    prune_list+="$ek"$'\n'
-                done <<< "$extra_keys"
-            fi
+        skill_shared_prune_keys[skill_count]=
+        skill_claude_prune_keys[skill_count]=
+        # Reconcile previously managed resources for each active target root.
+        if [[ $shared_agents = 1 && " $installed_shared_skills " = *" $name "* ]]; then
+            reconcile_skill_root_prune skills "$name" "$active_rels" || return 1
+            skill_shared_prune_keys[skill_count]=$reconciled_prune_list
         fi
-        skill_prune_keys[skill_count]=$prune_list
+        if [[ $l = 1 && " $installed_claude_skills " = *" $name "* ]]; then
+            reconcile_skill_root_prune claude-skills "$name" "$active_rels" || return 1
+            skill_claude_prune_keys[skill_count]=$reconciled_prune_list
+        fi
         skill_count=$((skill_count+1))
     done
     if [[ $selection_override = 1 ]]; then pass "Selection validated ($skill_count skills)"
@@ -993,46 +1058,121 @@ prepare_skills() {
     done
     return 0
 }
+manifest_skills_for_prefix() {
+    local prefix=$1
+    printf %s "$previous" | MANIFEST_ROOT_PREFIX="$prefix/" awk -F '\t' '
+        BEGIN {pfx = ENVIRON["MANIFEST_ROOT_PREFIX"]}
+        NR>1 && index($1, pfx)==1 {
+            rest = substr($1, length(pfx) + 1)
+            if (rest ~ /^[^\/]+\/SKILL\.md$/) {
+                sub(/\/SKILL\.md$/, "", rest)
+                if (!seen[rest]++) printf "%s ", rest
+            }
+        }
+    '
+}
 manifest_skill_extra_keys() {
-    local name=$1
-    printf %s "$previous" | MANIFEST_SKILL_PREFIX="skills/$name/" awk -F '\t' '
+    local prefix=$1 name=$2
+    printf %s "$previous" | MANIFEST_SKILL_PREFIX="$prefix/$name/" awk -F '\t' '
         BEGIN {pfx = ENVIRON["MANIFEST_SKILL_PREFIX"]}
         NR>1 && index($1, pfx)==1 && $1 != pfx "SKILL.md" && $1 != pfx "agents/openai.yaml" {print $1}
     ' | LC_ALL=C sort
 }
 plan_skills() {
-    local name key path doc entries prune_list rel mode src_hash src_id pol_mode policy enabled idx=0 installed_sorted extra_keys extra_key
+    local name key path ckey cpath doc cdoc entries shared_prune claude_prune rel mode src_hash src_id pol_mode policy enabled idx=0 installed_sorted extra_keys extra_key
     for name in $chosen; do
         key=skills/$name
         path=$HOME/.agents/$key
-        if [[ " $installed_skills " != *" $name "* ]]; then
-            skills_to_install="${skills_to_install:+$skills_to_install }$name"
-            if ! available_skill_dir "$path"; then
-                fail "Review existing skill directory $path before installing"; return
-            fi
-        fi
+        ckey=claude-skills/$name
+        cpath=$claude_dir/skills/$name
         doc=${skill_docs[idx]}
         entries=${skill_bundle_entries[idx]}
-        prune_list=${skill_prune_keys[idx]}
+        shared_prune=${skill_shared_prune_keys[idx]}
+        claude_prune=${skill_claude_prune_keys[idx]}
         idx=$((idx+1))
         pol_mode=$(skill_policy_for "$name")
-        policy=$(render_openai_policy "$pol_mode") || { fail "Invalid invocation policy for $name"; return; }
-        policy=${policy%.}
-        # Publish policy and supporting resources before SKILL.md.
-        plan_file "$key/agents/openai.yaml" "$path/agents/openai.yaml" 1 "$policy" 600 ""
-        if [[ -n $entries ]]; then
-            while IFS=$'\t' read -r rel mode src_hash src_id; do
-                [[ -n $rel ]] || continue
-                plan_file "$key/$rel" "$path/$rel" 1 "" "$mode" "$root/$key/$rel" "$src_hash" "$src_id"
-            done <<< "$entries"
+
+        # Shared skill root (~/.agents/skills/<name>) for Codex and Antigravity.
+        if [[ $shared_agents = 1 ]]; then
+            if [[ " $installed_shared_skills " != *" $name "* ]]; then
+                shared_skills_to_install="${shared_skills_to_install:+$shared_skills_to_install }$name"
+                if [[ " $skills_to_install " != *" $name "* ]]; then
+                    skills_to_install="${skills_to_install:+$skills_to_install }$name"
+                fi
+                if ! available_skill_dir "$path"; then
+                    fail "Review existing skill directory $path before installing"; return
+                fi
+            fi
+            policy=$(render_openai_policy "$pol_mode") || { fail "Invalid invocation policy for $name"; return; }
+            policy=${policy%.}
+            # Publish policy and supporting resources before SKILL.md.
+            plan_file "$key/agents/openai.yaml" "$path/agents/openai.yaml" 1 "$policy" 600 ""
+            if [[ -n $entries ]]; then
+                while IFS=$'\t' read -r rel mode src_hash src_id; do
+                    [[ -n $rel ]] || continue
+                    plan_file "$key/$rel" "$path/$rel" 1 "" "$mode" "$root/$key/$rel" "$src_hash" "$src_id"
+                done <<< "$entries"
+            fi
+            plan_file "$key/SKILL.md" "$path/SKILL.md" 1 "$doc" 600 ""
+            # Remove previously managed resources missing from the selected bundle (prune-gated).
+            if [[ -n $shared_prune ]]; then
+                while IFS= read -r extra_key; do
+                    [[ -n $extra_key ]] || continue
+                    plan_file "$extra_key" "$HOME/.agents/$extra_key" 0 "" "" ""
+                done <<< "$shared_prune"
+            fi
+        elif [[ " $installed_shared_skills " = *" $name "* ]]; then
+            extra_keys=$(manifest_skill_extra_keys skills "$name") ||
+                { fail "Cannot read manifest entries for skills/$name"; return; }
+            plan_file "$key/agents/openai.yaml" "$path/agents/openai.yaml" 2
+            if [[ -n $extra_keys ]]; then
+                while IFS= read -r extra_key; do
+                    [[ -n $extra_key ]] || continue
+                    plan_file "$extra_key" "$HOME/.agents/$extra_key" 2
+                done <<< "$extra_keys"
+            fi
+            plan_file "$key/SKILL.md" "$path/SKILL.md" 2
         fi
-        plan_file "$key/SKILL.md" "$path/SKILL.md" 1 "$doc" 600 ""
-        # Remove previously managed resources missing from the selected bundle (prune-gated).
-        if [[ -n $prune_list ]]; then
-            while IFS= read -r extra_key; do
-                [[ -n $extra_key ]] || continue
-                plan_file "$extra_key" "$HOME/.agents/$extra_key" 0 "" "" ""
-            done <<< "$prune_list"
+
+        # Claude Code native skill root ($CLAUDE_CONFIG_DIR/skills/<name>).
+        if [[ $l = 1 ]]; then
+            if [[ " $installed_claude_skills " != *" $name "* ]]; then
+                claude_skills_to_install="${claude_skills_to_install:+$claude_skills_to_install }$name"
+                if [[ " $skills_to_install " != *" $name "* ]]; then
+                    skills_to_install="${skills_to_install:+$skills_to_install }$name"
+                fi
+                if ! available_skill_dir "$cpath"; then
+                    fail "Review existing skill directory $cpath before installing"; return
+                fi
+            fi
+            cdoc=$(render_claude_skill_doc "$doc" "$pol_mode") || { fail "Invalid Claude skill document for $name"; return; }
+            cdoc=${cdoc%.}
+            # Publish supporting resources before SKILL.md.
+            if [[ -n $entries ]]; then
+                while IFS=$'\t' read -r rel mode src_hash src_id; do
+                    [[ -n $rel ]] || continue
+                    plan_file "$ckey/$rel" "$cpath/$rel" 1 "" "$mode" "$root/$key/$rel" "$src_hash" "$src_id"
+                done <<< "$entries"
+            fi
+            plan_file "$ckey/SKILL.md" "$cpath/SKILL.md" 1 "$cdoc" 600 ""
+            if [[ -n $claude_prune ]]; then
+                while IFS= read -r extra_key; do
+                    [[ -n $extra_key ]] || continue
+                    rel=${extra_key#claude-skills/"$name"/}
+                    plan_file "$extra_key" "$cpath/$rel" 0 "" "" ""
+                done <<< "$claude_prune"
+            fi
+        elif [[ " $installed_claude_skills " = *" $name "* ]]; then
+            extra_keys=$(manifest_skill_extra_keys claude-skills "$name") ||
+                { fail "Cannot read manifest entries for claude-skills/$name"; return; }
+            if [[ -n $extra_keys ]]; then
+                while IFS= read -r extra_key; do
+                    [[ -n $extra_key ]] || continue
+                    rel=${extra_key#claude-skills/"$name"/}
+                    plan_file "$extra_key" "$cpath/$rel" 2
+                done <<< "$extra_keys"
+            fi
+            plan_file "$ckey/SKILL.md" "$cpath/SKILL.md" 2
         fi
     done
     enabled=0
@@ -1040,23 +1180,40 @@ plan_skills() {
     installed_sorted=$(sort_words "$installed_skills") || { fail "Cannot sort installed skills"; return; }
     for name in $installed_sorted; do
         [[ " $chosen " = *" $name "* ]] && continue
-        key=skills/$name
-        path=$HOME/.agents/$key
-        extra_keys=$(manifest_skill_extra_keys "$name") ||
-            { fail "Cannot read manifest entries for skills/$name"; return; }
-        # Remove SKILL.md first, supporting resources next, and policy last.
-        plan_file "$key/SKILL.md" "$path/SKILL.md" "$enabled"
-        if [[ -n $extra_keys ]]; then
-            while IFS= read -r extra_key; do
-                [[ -n $extra_key ]] || continue
-                plan_file "$extra_key" "$HOME/.agents/$extra_key" "$enabled"
-            done <<< "$extra_keys"
+        if [[ " $installed_shared_skills " = *" $name "* ]]; then
+            key=skills/$name
+            path=$HOME/.agents/$key
+            extra_keys=$(manifest_skill_extra_keys skills "$name") ||
+                { fail "Cannot read manifest entries for skills/$name"; return; }
+            # Remove SKILL.md first, supporting resources next, and policy last.
+            plan_file "$key/SKILL.md" "$path/SKILL.md" "$enabled"
+            if [[ -n $extra_keys ]]; then
+                while IFS= read -r extra_key; do
+                    [[ -n $extra_key ]] || continue
+                    plan_file "$extra_key" "$HOME/.agents/$extra_key" "$enabled"
+                done <<< "$extra_keys"
+            fi
+            plan_file "$key/agents/openai.yaml" "$path/agents/openai.yaml" "$enabled"
         fi
-        plan_file "$key/agents/openai.yaml" "$path/agents/openai.yaml" "$enabled"
+        if [[ " $installed_claude_skills " = *" $name "* ]]; then
+            ckey=claude-skills/$name
+            cpath=$claude_dir/skills/$name
+            extra_keys=$(manifest_skill_extra_keys claude-skills "$name") ||
+                { fail "Cannot read manifest entries for claude-skills/$name"; return; }
+            # Remove SKILL.md first, supporting resources last.
+            plan_file "$ckey/SKILL.md" "$cpath/SKILL.md" "$enabled"
+            if [[ -n $extra_keys ]]; then
+                while IFS= read -r extra_key; do
+                    [[ -n $extra_key ]] || continue
+                    rel=${extra_key#claude-skills/"$name"/}
+                    plan_file "$extra_key" "$cpath/$rel" "$enabled"
+                done <<< "$extra_keys"
+            fi
+        fi
     done
 }
 manifest_skills() {
-    # Validate v2, v3, or v4 manifest records and return installed skill names.
+    # Validate v2, v3, or v4 manifest records and return unique installed skill names.
     local core_list
     core_list=$(IFS='|'; printf '%s' "${files[*]}")
     printf %s "$previous" | awk -F '\t' \
@@ -1094,6 +1251,13 @@ manifest_skills() {
         $1=="" || !valid_abs_path($2) || $3 !~ /^[a-f0-9]{64}$/ || $4 !~ /^[01]$/ || $5 !~ /^[012]$/ || $6=="" {bad=1; next}
         $1=="codex" || $1=="agy" {
             if (version==4 && $7!="-") {bad=1; next}
+            shared_agents++
+            agents++
+            next
+        }
+        $1=="claude" {
+            if (version<4 || $7!="-") {bad=1; next}
+            claude_agents++
             agents++
             next
         }
@@ -1111,18 +1275,39 @@ manifest_skills() {
             if (name !~ slug || length(name)>limit) {bad=1; next}
             rel = substr($1, length("skills/" name "/") + 1)
             if (!valid_rel_segments(rel)) {bad=1; next}
-            skill_seen[name] = 1
+            shared_skill_seen[name] = 1
+            all_skill_seen[name] = 1
             if (rel == "SKILL.md") {
                 if (version==4 && $7!="600") {bad=1; next}
-                has_doc[name]++
-                docs++
-                printf "%s ", name
+                has_shared_doc[name]++
             } else if (rel == "agents/openai.yaml") {
                 if (version==4 && $7!="600") {bad=1; next}
-                has_policy[name]++
+                has_shared_policy[name]++
             } else if (version==4 && rel ~ /^scripts\/.+/) {
                 if ($7!="600" && $7!="700") {bad=1; next}
             } else if (version==4 && rel ~ /^(references|assets)\/.+/) {
+                if ($7!="600") {bad=1; next}
+            } else {
+                bad=1; next
+            }
+            next
+        }
+        /^claude-skills\// {
+            if (version<4) {bad=1; next}
+            nparts = split($1, p, "/")
+            if (nparts < 3) {bad=1; next}
+            name = p[2]
+            if (name !~ slug || length(name)>limit) {bad=1; next}
+            rel = substr($1, length("claude-skills/" name "/") + 1)
+            if (!valid_rel_segments(rel)) {bad=1; next}
+            claude_skill_seen[name] = 1
+            all_skill_seen[name] = 1
+            if (rel == "SKILL.md") {
+                if ($7!="600") {bad=1; next}
+                has_claude_doc[name]++
+            } else if (rel ~ /^scripts\/.+/) {
+                if ($7!="600" && $7!="700") {bad=1; next}
+            } else if (rel ~ /^(references|assets)\/.+/) {
                 if ($7!="600") {bad=1; next}
             } else {
                 bad=1; next
@@ -1138,9 +1323,21 @@ manifest_skills() {
             snapshots++
         }
         END {
-            if (bad || !agents || snapshots!=count || docs!=expected) exit 1
+            unique_skills = 0
+            for (name in all_skill_seen) unique_skills++
+            if (bad || !agents || snapshots!=count || unique_skills!=expected) exit 1
             if (version==4 && helper_count!=1) exit 1
-            for (name in skill_seen) if (has_doc[name]!=1 || has_policy[name]!=1) exit 1
+            for (name in shared_skill_seen) {
+                if (has_shared_doc[name]!=1 || has_shared_policy[name]!=1) exit 1
+                shared_skill_total++
+            }
+            for (name in claude_skill_seen) {
+                if (has_claude_doc[name]!=1) exit 1
+                claude_skill_total++
+            }
+            if (shared_skill_total>0 && !shared_agents) exit 1
+            if (claude_skill_total>0 && !claude_agents) exit 1
+            for (name in all_skill_seen) printf "%s ", name
         }'
 }
 load_interactive_helper() {
@@ -1212,7 +1409,13 @@ run() {
     [[ ${HOME:-} = /* && $HOME != / && -d $HOME ]] || { fail "Use a non-root HOME directory"; exit 1; }
     base=$HOME/.agentkit; meta=$base/manifest.tsv; lock=$base/.lock
     codex_dir=${CODEX_HOME:-$HOME/.codex}
-    [[ $codex_dir != "$HOME/.gemini" && $codex_dir != "$base"* ]] || { fail "Use a separate CODEX_HOME"; exit 1; }
+    claude_dir=${CLAUDE_CONFIG_DIR:-$HOME/.claude}
+    [[ $codex_dir != "$HOME/.gemini" && $codex_dir != "$HOME/.agents" && $codex_dir != "$base"* ]] ||
+        { fail "Use a separate CODEX_HOME"; exit 1; }
+    [[ $claude_dir != "$HOME/.gemini" && $claude_dir != "$HOME/.agents" && $claude_dir != "$codex_dir" &&
+       $claude_dir != "$base"* && $claude_dir != "$codex_dir"/* && $codex_dir != "$claude_dir"/* &&
+       $claude_dir != "$HOME/.agents"/* && $claude_dir != "$HOME/.gemini"/* ]] ||
+        { fail "Use a separate CLAUDE_CONFIG_DIR"; exit 1; }
     for tool in git awk shasum stat cat cmp cp mv mkdir rm rmdir mktemp chmod date cut dirname uname ls; do
         command -v "$tool" >/dev/null || fail "Install missing $tool"
     done
@@ -1220,19 +1423,31 @@ run() {
     [[ $errors = 0 ]] || exit 1
     pass "macOS $(uname -m), Bash $BASH_VERSION and required utilities"
     safe "$base/backups/example" && safe "$lock" && [[ ! -e $lock ]] || { fail "Inspect runtime paths and lock"; exit 1; }
-    c=0; a=0
+    c=0; a=0; l=0
     if command -v codex >/dev/null; then c=1; pass "Codex available"; else warn "Codex missing from PATH"; fi
     if command -v agy >/dev/null; then a=1; pass "agy available"
     elif [[ ${AGENTKIT_DISABLE_BUNDLED:-0} != 1 && -x /Applications/Gemini.app/Contents/Helpers/agy ]]; then a=1; warn "Bundled agy outside PATH"
     else warn "agy unavailable"; fi
+    if command -v claude >/dev/null; then l=1; pass "Claude Code available"; else warn "Claude Code unavailable"; fi
+    shared_agents=0
+    if [[ $c = 1 || $a = 1 ]]; then shared_agents=1; fi
     if [[ $op != uninstall ]]; then
         if [[ -s $codex_dir/AGENTS.override.md && $c = 1 ]]; then fail "Review Codex global override"; fi
         for f in "$HOME"/.gemini/{GEMINI.md,config/{AGENTS.md,GEMINI.md,rules.json,rules/*.md,plugins/*/rules/*.md}}; do
             if [[ -f $f ]]; then warn "Review additional rules $f"; fi
         done
+        if [[ $l = 1 ]]; then
+            for f in "$claude_dir"/CLAUDE.local.md "$claude_dir"/rules/*.md; do
+                if [[ -f $f ]]; then warn "Review additional rules $f"; fi
+            done
+            if [[ -n ${CLAUDE_CODE_DISABLE_CLAUDE_MDS:-} && ${CLAUDE_CODE_DISABLE_CLAUDE_MDS} != 0 ]]; then
+                warn "CLAUDE_CODE_DISABLE_CLAUDE_MDS is set; Claude Code may skip global CLAUDE.md"
+            fi
+        fi
     fi
     load "$meta" || { fail "Inspect $meta"; exit 1; }
-    raw_meta=$value; previous=$value; had=$present; installed_skills=
+    raw_meta=$value; previous=$value; had=$present
+    installed_skills=; installed_shared_skills=; installed_claude_skills=
     orig_meta_present=$had; orig_meta_bytes=$raw_meta
     orig_meta_identity=$f_id; orig_meta_digest=$f_digest; orig_meta_mode=$f_mode
     if [[ $had = 1 ]]; then
@@ -1243,19 +1458,21 @@ run() {
             fail "Incomplete, legacy or corrupt manifest. Preserve files and recover matching manifest and originals from $base/backups"
             exit 1
         fi
+        installed_shared_skills=$(manifest_skills_for_prefix skills) || { fail "Cannot inspect installed shared skills"; exit 1; }
+        installed_claude_skills=$(manifest_skills_for_prefix claude-skills) || { fail "Cannot inspect installed Claude skills"; exit 1; }
         IFS=$'\t' read -r installed_ver installed_branch installed_rev _ <<< "${previous%%$'\n'*}"
         pass "Installed ${previous%%$'\n'*}"
     elif [[ $op = uninstall ]]; then
         for f in "${files[@]}" "$handoff_helper"; do
             [[ ! -e $base/$f && ! -L $base/$f ]] || { fail "Missing manifest. Recover matching state from $base/backups"; exit 1; }
         done
-        for f in "$codex_dir/AGENTS.md" "$HOME/.gemini/AGENTS.md"; do
+        for f in "$codex_dir/AGENTS.md" "$HOME/.gemini/AGENTS.md" "$claude_dir/CLAUDE.md"; do
             load "$f" && [[ $value != *agentkit:* ]] || { fail "Check missing ownership manifest"; exit 1; }
         done
         echo "Nothing installed"; return
     elif [[ $op = doctor ]]; then warn "No installation manifest"; fi
-    if [[ $op = install && $c$a = 00 && $had = 0 ]]; then warn "No CLI available, skipping installation"; return; fi
-    if [[ $op = uninstall || $root = "$base" || ( $op = install && $c$a = 00 ) ]]; then source_ok=0
+    if [[ $op = install && $c$a$l = 000 && $had = 0 ]]; then warn "No CLI available, skipping installation"; return; fi
+    if [[ $op = uninstall || $root = "$base" || ( $op = install && $c$a$l = 000 ) ]]; then source_ok=0
     else
         read_git_provenance --check-status || exit 1
         branch=$git_branch; rev=$git_rev
@@ -1263,11 +1480,15 @@ run() {
         if [[ $op = install && $had = 1 && $installed_branch != "$branch" ]]; then
             branch_switched=1
         fi
-        for f in codex agy; do
-            load "$root/$f/AGENTS.md" && [[ -n $value && $value != *agentkit:* ]] ||
-                { fail "Check $f adapter. Use nonempty regular text without reserved markers"; exit 1; }
-            record_plan_source "$root/$f/AGENTS.md" "$f_digest" "$f_id" || exit 1
-            if [[ $f = codex ]]; then codex_part=$value; else agy_part=$value; fi
+        for f in codex/AGENTS.md agy/AGENTS.md claude/CLAUDE.md; do
+            load "$root/$f" && [[ -n $value && $value != *agentkit:* ]] ||
+                { fail "Check ${f%%/*} adapter. Use nonempty regular text without reserved markers"; exit 1; }
+            record_plan_source "$root/$f" "$f_digest" "$f_id" || exit 1
+            case $f in
+                codex/AGENTS.md) codex_part=$value ;;
+                agy/AGENTS.md) agy_part=$value ;;
+                claude/CLAUDE.md) claude_part=$value ;;
+            esac
         done
         shared=; index=0
         for f in "${files[@]}"; do
@@ -1307,6 +1528,7 @@ run() {
     plan_file "$handoff_helper" "$base/$handoff_helper" 1 "$helper_source"
     plan_file codex "$codex_dir/AGENTS.md" "$c"
     plan_file agy "$HOME/.gemini/AGENTS.md" "$a"
+    plan_file claude "$claude_dir/CLAUDE.md" "$l"
     plan_skills
     [[ $seen = $(printf %s "$previous" | awk 'END {print NR ? NR-1 : 0}') ]] || fail "Unknown manifest entries"
     [[ $errors = 0 ]] || exit 1
@@ -1362,7 +1584,7 @@ run() {
         if (( n || doctor_drift )); then warn "Run install --dry-run to review drift"; fi
         echo "Verify instruction loading manually in new sessions"; return
     fi
-    if [[ $op = install && $c$a = 00 ]]; then warn "No CLI available, skipping installation"; return; fi
+    if [[ $op = install && $c$a$l = 000 ]]; then warn "No CLI available, skipping installation"; return; fi
     if [[ $op = uninstall ]]; then
         queue "$meta" DELETE "" "600" "" "$orig_meta_present" "$orig_meta_identity" "$orig_meta_digest" "$orig_meta_mode"
     else
