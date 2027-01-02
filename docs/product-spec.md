@@ -15,11 +15,14 @@ AgentKit is a shared context and workflow layer, not a replacement AI agent or o
 ## 2. Goals and Design Principles
 
 1. **Agent-agnostic:** Use shared data and workflows that all three supported agents can understand.
-2. **Native-first:** Prefer existing CLI capabilities over custom replacements. Do not require an AgentKit wrapper to launch an agent.
-3. **Install once, update deliberately:** Install AgentKit, choose skills, and configure data scopes once per machine. Apply updates explicitly rather than reconfiguring every session.
-4. **Human-controlled:** Task recording, memory capture, handoff, resume, and prompt audits are explicitly initiated by the user in the MVP.
-5. **Data isolation:** Separate personal and company data using verifiable scopes. Git branches alone are not a security boundary.
-6. **Verifiable:** Measure success through observable outcomes and real CLI tests. An agent's claim of completion is not sufficient evidence.
+2. **Native-first:** Prefer each agent's native CLI, discovery paths, models, tools, and invocation policies over custom wrappers or replacements.
+3. **File-first & Human-readable:** Store runtime data and handoffs as plain files with meaningful directory and file names so users can browse and read them directly in their IDE. Use identity hashes only where necessary for disambiguation and verification.
+4. **Minimal commands:** Avoid introducing unnecessary user-facing CLI commands or unified wrappers.
+5. **Manual-first (Human-controlled):** Task recording, memory capture, handoff, resume, and prompt audits are explicitly initiated by the user; no automatic orchestration or background processing in the MVP.
+6. **Install once, update deliberately:** Install AgentKit, choose skills, and configure data scopes once per machine. Apply updates explicitly rather than reconfiguring every session.
+7. **No premature abstraction & M1 safety guarantees:** Keep shell utilities minimal, macOS Bash 3.2 compatible, dependency-free, and preserve ownership checks, atomic writes, locks, backups, and rollback guarantees established in M1.
+8. **Data isolation:** Separate personal and company data using verifiable scopes. Git branches alone are not a security boundary.
+9. **Verifiable:** Measure success through observable outcomes and real CLI tests. Separate automated fixture tests from live authenticated agent verification; an agent's claim of completion is not sufficient evidence.
 
 ## 3. Supported Environments
 
@@ -96,23 +99,26 @@ All capabilities below are within the MVP, even if delivered through separate mi
 
 Runtime data must be separate from the source and configuration repository.
 
-The following is an illustrative logical layout, not a finalized filesystem contract. Preserve compatibility with existing handoffs and manifests.
+The following is an illustrative logical layout for MVP runtime data. Handoff storage in M2 uses human-readable `<project>/<branch>/latest.md` directories under `~/.agentkit/handoffs/` (with readable metadata and collision disambiguation) without automatic migration or silent deletion of legacy hash-only directories.
 
 ```text
 ~/.agentkit/
   shared/
   scripts/
   manifest.tsv
-  workspaces/
+  handoffs/
+    <project>/
+      <branch>/
+        latest.md
+        backups/
+  workspaces/          # Planned for M3+ scope isolation
     personal/
       tasks/
       memory/
-      handoffs/
       prompt-audits/
     work/
       tasks/
       memory/
-      handoffs/
       prompt-audits/
 ```
 
@@ -143,8 +149,8 @@ Potential new skill names such as `agentkit-remember`, `agentkit-recall`, and `a
 | Milestone | Deliverables | Exit gate |
 | --- | --- | --- |
 | M0 — Product Specification | Confirm vision, MVP, and data boundaries | Establish this document as the baseline; make scope changes deliberately. |
-| M1 — Installer Foundation | Resolve known safety issues, support full skill bundles, and introduce per-skill invocation policies | Pass install, update, uninstall, rollback, and no-op installation tests. |
-| M2 — Three-Agent Compatibility | Add the Claude adapter while preserving native Codex and Antigravity workflows | Verify discovery, invocation, handoff, and resume using all three real CLIs. Target readiness before 2027-01-19, subject to machine availability and company policy. |
+| M1 — Installer Foundation | Resolve known safety issues, support full skill bundles, and introduce per-skill invocation policies | Completed and merged into `main` (`1d61285`, PR #9). |
+| M2 — Three-Agent Compatibility & Handoff Experience | **M2.1** Human-readable handoff storage (`~/.agentkit/handoffs/<project>/<branch>/latest.md`), **M2.2** Claude Code adapter (global `CLAUDE.md`, native skills & policies, manifest/rollback/doctor/uninstall), and **M2.3** Three-agent integration verification | Pass automated three-agent matrix and all M1 regressions; document real CLI verification results and pending gaps separately. Target readiness before 2027-01-19, subject to machine availability and company policy. |
 | M3 — Work Memory | Manual task capture, learning memory, recall, and scope validation | Verify recording and retrieval from an independent session or agent, including data isolation. |
 | M4 — Prompt Audit and MVP Verification | Manual audit, stored learning, and end-to-end evidence | Audit a real authorized task and satisfy the complete Definition of Done. |
 
