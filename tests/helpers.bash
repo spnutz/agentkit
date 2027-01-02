@@ -15,7 +15,7 @@ write_manifest() {
 
 copy_installer_fixture() {
     local target=$1
-    cp -R shared scripts codex agy install.sh uninstall.sh "$target/"
+    cp -R shared scripts codex agy claude install.sh uninstall.sh "$target/"
     mkdir "$target/config" "$target/skills"
     cp -R skills/agentkit-handoff skills/agentkit-resume "$target/skills/"
     printf '# One skill directory name per line. No skills enabled by default.\n' > "$target/config/skills.conf"

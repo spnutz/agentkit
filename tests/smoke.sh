@@ -15,7 +15,7 @@ cd "$(dirname "$0")/.."
 r="$t/source repo"
 mkdir "$r"
 source tests/helpers.bash
-cp -R shared scripts codex agy *.sh "$r/"
+cp -R shared scripts codex agy claude *.sh "$r/"
 cd "$r"
 # A machine branch can have real skills enabled, including the fixture names.
 reg=config/skills.conf
@@ -168,10 +168,15 @@ s=$(snapshot_state "$HOME" config)
 assert_read_only ./scripts/doctor.sh > "$t/log"
 grep -q 'review drift' "$t/log"
 rm "$t/bin/codex" "$t/bin/agy"
+# With no CLIs and no explicit deselection, install skips writes (M2-07 tests 000 explicit deselection separately).
+cp "$reg" "$t/reg-deselect"
+printf '%s\n' alpha beta > "$reg"
+s_nod=$(snapshot_state "$HOME" config)
 i
 grep -q 'skipping installation' "$t/log"
 assert_absent '^(CREATE|UPDATE|DELETE) ' "$t/log"
-assert_state "$s" "$HOME" config
+assert_state "$s_nod" "$HOME" config
+mv "$t/reg-deselect" "$reg"
 for cli in codex agy; do ln -s /usr/bin/true "$t/bin/$cli"; done
 policy=$dest/beta/agents/openai.yaml
 mv "$policy" "$t/policy"
@@ -367,7 +372,7 @@ printf '%s\n' "$t/other/.git" > "$wt/gitdir"
 echo ../.. > "$wt/commondir"
 echo 'ref: refs/heads/machine/test' > "$wt/HEAD"
 git -C "$t/other" worktree list --porcelain | grep -F "$t/other"
-cp -R config skills shared scripts codex agy *.sh "$t/other/"
+cp -R config skills shared scripts codex agy claude *.sh "$t/other/"
 check=$(snapshot_state "$HOME" "$t/other/config")
 (cd "$t/other"; ./install.sh --dry-run > "$t/log")
 assert_state "$check" "$HOME" "$t/other/config"

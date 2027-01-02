@@ -9,7 +9,7 @@ This document captures the working conventions, safety rules, and verification p
   - Curated skills are normalized to AgentKit's supported front matter, invocation policy, and bundle conventions when imported into `skills/`.
   - At installation and update time, the installer validates every selected and managed skill deterministically and fails closed on invalid metadata, unsafe paths, or ownership conflicts instead of mutating or guessing source intent.
 - **Runtime constraints:** Target macOS system utilities and Bash 3.2 (`/bin/bash`). Avoid external runtimes, daemons, or unnecessary dependencies.
-- **Data and environment isolation:** Never test against the user's real `HOME` or installed `~/.agentkit`, `~/.codex`, `~/.gemini`, or `~/.agents` directories. Use disposable `/private/tmp` fixtures with `env -i` and isolated Git repositories.
+- **Data and environment isolation:** Never test against the user's real `HOME` or installed `~/.agentkit`, `~/.codex`, `~/.gemini`, `~/.agents`, or `~/.claude` directories. Use disposable `/private/tmp` fixtures with `env -i` and isolated Git repositories.
 
 ## Branching and Commits
 
@@ -40,8 +40,8 @@ done
 ./tests/smoke.sh
 ./tests/interactive.sh
 ./tests/handoff.sh
-# When present (PR 8+):
 ./tests/bundle.sh
+./tests/three-agent.sh
 ```
 
 ## Language Conventions

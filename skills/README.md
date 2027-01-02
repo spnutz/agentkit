@@ -23,7 +23,8 @@ skills/<name>/
 
 Bundle rules:
 
-- `agents/openai.yaml` is generated from `config/skill-policies.conf`. Do not commit an `agents/` directory inside `skills/<name>/` (metadata collisions are rejected).
+- `agents/openai.yaml` is generated from `config/skill-policies.conf` for Codex/Antigravity (`~/.agents/skills/<name>/`). Do not commit an `agents/` directory inside `skills/<name>/` (metadata collisions are rejected).
+- For Claude Code (`$CLAUDE_CONFIG_DIR/skills/<name>/`, default `~/.claude/skills/<name>/`), the installer renders `disable-model-invocation: true` into `SKILL.md` frontmatter for `manual` skills and omits it for `native` skills (without copying `agents/openai.yaml`). Do not hardcode `disable-model-invocation` in shared source `skills/<name>/SKILL.md` frontmatter.
 - Other top-level files or directories inside `skills/<name>/` (for example `.DS_Store`, `README.md`, or unknown subdirectories) are rejected before publication.
 - Symlinks (including broken links), hard links, special files (FIFOs, sockets, device nodes), control characters, and case-insensitive path collisions are rejected.
 - Spaces in nested filenames and directory names are preserved. Binary assets (including embedded NUL bytes) are copied and verified with file-backed SHA-256 and `cmp`.
@@ -52,7 +53,7 @@ Rules for `config/skill-policies.conf`:
 - Duplicate skill entries, invalid skill names, unknown policies, or extra tokens block installation.
 - Skills omitted from `config/skill-policies.conf` default to `manual`.
 - Protected skills (`agentkit-handoff`, `agentkit-resume`) must remain `manual`.
-- The installer renders adapter metadata such as `agents/openai.yaml` from the resolved policy (`allow_implicit_invocation: false` for `manual`, `allow_implicit_invocation: true` for `native`).
+- The installer renders native invocation policy per agent from the resolved policy: `agents/openai.yaml` (`allow_implicit_invocation: false|true`) under `~/.agents/skills/<name>/` for Codex/Antigravity, and `disable-model-invocation: true` in `SKILL.md` frontmatter (omitted for `native`) under `$CLAUDE_CONFIG_DIR/skills/<name>/` for Claude Code.
 - Keep explicit invocation guidance inside shared `manual` `SKILL.md` documents so manual-only behavior stays clear across CLIs with different metadata capabilities. Verify native CLI behavior separately from generated metadata files.
 
 See the repository [README](../README.md#shared-skills) for full front matter rules and installation commands.
