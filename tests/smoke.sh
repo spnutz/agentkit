@@ -168,10 +168,15 @@ s=$(snapshot_state "$HOME" config)
 assert_read_only ./scripts/doctor.sh > "$t/log"
 grep -q 'review drift' "$t/log"
 rm "$t/bin/codex" "$t/bin/agy"
+# With no CLIs and no explicit deselection, install skips writes (M2-07 tests 000 explicit deselection separately).
+cp "$reg" "$t/reg-deselect"
+printf '%s\n' alpha beta > "$reg"
+s_nod=$(snapshot_state "$HOME" config)
 i
 grep -q 'skipping installation' "$t/log"
 assert_absent '^(CREATE|UPDATE|DELETE) ' "$t/log"
-assert_state "$s" "$HOME" config
+assert_state "$s_nod" "$HOME" config
+mv "$t/reg-deselect" "$reg"
 for cli in codex agy; do ln -s /usr/bin/true "$t/bin/$cli"; done
 policy=$dest/beta/agents/openai.yaml
 mv "$policy" "$t/policy"

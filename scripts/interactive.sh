@@ -188,6 +188,10 @@ print_skill_menu() {
     if [[ $a = 1 ]]; then
         if [[ -n $cli_summary ]]; then cli_summary+=", agy"; else cli_summary=agy; fi
     fi
+    if [[ ${l:-0} = 1 ]]; then
+        if [[ -n $cli_summary ]]; then cli_summary+=", claude"; else cli_summary=claude; fi
+    fi
+    if [[ -z $cli_summary ]]; then cli_summary=none; fi
 
     printf '\nAgentKit Installer\n'
     printf -- '-----------------------------\n\n'

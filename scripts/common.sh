@@ -33,7 +33,7 @@ read_text() {
 }
 safe() {
     local p=$1
-    [[ $p = /* && $p != */ && $p != *$'\t'* && $p != *$'\n'* && $p != *$'\r'* &&
+    [[ $p = /* && $p != */ && $p != *[[:cntrl:]]* &&
         $p != */../* && $p != */./* && $p != */.. && $p != */. && $p != *//* ]] || return 1
     while [[ $p != / ]]; do
         if [[ -L $p ]]; then
@@ -43,6 +43,97 @@ safe() {
         if [[ $p != "$1" && -e $p && ! -d $p ]]; then return 1; fi
         p=${p%/*}; p=${p:-/}
     done
+}
+canonical_root_key() {
+    local p=$1 anc=$1 tail= phys low
+    root_canon_low=; root_dev_ino=
+    safe "$p" || return 1
+    while [[ ! -e $anc && $anc != / ]]; do
+        tail="/${anc##*/}$tail"
+        anc=${anc%/*}
+        anc=${anc:-/}
+    done
+    [[ -d $anc && ! -L $anc ]] || return 1
+    phys=$(cd "$anc" && pwd -P && printf .) || return 1
+    phys=${phys%$'\n.'}
+    if [[ $phys = / ]]; then
+        phys=$tail
+    else
+        phys="$phys$tail"
+    fi
+    low=$(printf %s "$phys" | LC_ALL=C awk '{print tolower($0)}') || return 1
+    root_canon_low=$low
+    if [[ -e $p ]]; then
+        [[ -d $p && ! -L $p ]] || return 1
+        root_dev_ino=$(stat -f '%d:%i' "$p") || return 1
+    fi
+}
+path_has_ancestor_id() {
+    local p=$1 target_id=$2 cur=$1
+    [[ -n $target_id ]] || return 1
+    while [[ $cur != / ]]; do
+        if [[ -d $cur && ! -L $cur && $(stat -f '%d:%i' "$cur") = "$target_id" ]]; then
+            return 0
+        fi
+        cur=${cur%/*}; cur=${cur:-/}
+    done
+    return 1
+}
+roots_overlap() {
+    local a_path=$1 b_path=$2 a_low a_id b_low b_id
+    canonical_root_key "$a_path" || return 2
+    a_low=$root_canon_low; a_id=$root_dev_ino
+    canonical_root_key "$b_path" || return 2
+    b_low=$root_canon_low; b_id=$root_dev_ino
+    if [[ $a_low = "$b_low" || $a_low = "$b_low"/* || $b_low = "$a_low"/* ]]; then
+        return 0
+    fi
+    if [[ -n $a_id && -n $b_id && $a_id = "$b_id" ]]; then
+        return 0
+    fi
+    if path_has_ancestor_id "$a_path" "$b_id" || path_has_ancestor_id "$b_path" "$a_id"; then
+        return 0
+    fi
+    return 1
+}
+validate_agent_roots() {
+    local other rc
+    safe "$codex_dir" || { fail "Use a separate CODEX_HOME"; return 1; }
+    safe "$claude_dir" || { fail "Use a separate CLAUDE_CONFIG_DIR"; return 1; }
+    for other in "$HOME/.gemini" "$HOME/.agents" "$base"; do
+        rc=0; roots_overlap "$codex_dir" "$other" || rc=$?
+        if [[ $rc != 1 ]]; then
+            fail "Use a separate CODEX_HOME"
+            return 1
+        fi
+    done
+    for other in "$HOME/.gemini" "$HOME/.agents" "$base"; do
+        rc=0; roots_overlap "$claude_dir" "$other" || rc=$?
+        if [[ $rc != 1 ]]; then
+            fail "Use a separate CLAUDE_CONFIG_DIR"
+            return 1
+        fi
+    done
+    rc=0; roots_overlap "$codex_dir" "$claude_dir" || rc=$?
+    if [[ $rc != 1 ]]; then
+        if [[ -n ${CODEX_HOME:-} && -z ${CLAUDE_CONFIG_DIR:-} ]]; then
+            fail "Use a separate CODEX_HOME"
+        else
+            fail "Use a separate CLAUDE_CONFIG_DIR"
+        fi
+        return 1
+    fi
+    return 0
+}
+record_unchanged() {
+    local u_path=$1 u_id=$2 u_digest=$3 u_mode=$4
+    if [[ $op = install ]]; then
+        unchanged_paths[unchanged_count]=$u_path
+        unchanged_hashes[unchanged_count]=$u_digest
+        unchanged_identities[unchanged_count]=$u_id
+        unchanged_modes[unchanged_count]=$u_mode
+        unchanged_count=$((unchanged_count+1))
+    fi
 }
 inspect_file() {
     present=0; f_digest=; f_mode=; f_id=
@@ -209,12 +300,7 @@ queue() {
         if [[ $op = doctor ]]; then pass "Current $path"
         else
             echo "UNCHANGED $path"
-            if [[ $op = install ]]; then
-                unchanged_paths[unchanged_count]=$path
-                unchanged_hashes[unchanged_count]=$base_digest
-                unchanged_identities[unchanged_count]=$base_id
-                unchanged_count=$((unchanged_count+1))
-            fi
+            record_unchanged "$path" "$base_id" "$base_digest" "$base_mode"
         fi
         return
     fi
@@ -309,7 +395,10 @@ plan_file() {
             else
                 echo "SKIP $key"
             fi
-            if [[ -n $line ]]; then record "$digest" "$rec_mode"; fi
+            if [[ -n $line ]]; then
+                record "$digest" "$rec_mode"
+                record_unchanged "$path" "$dst_id" "$dst_digest" "$dst_mode"
+            fi
             return
         fi
         if [[ $op = uninstall || $enabled = 0 ]]; then
@@ -376,7 +465,10 @@ plan_file() {
     fi
     if [[ $enabled = 0 || $source_ok = 0 ]]; then
         echo "SKIP $key"
-        if [[ -n $line ]]; then record "$digest" "-"; fi
+        if [[ -n $line ]]; then
+            record "$digest" "-"
+            record_unchanged "$path" "$dst_id" "$dst_digest" "$dst_mode"
+        fi
         return
     fi
     if [[ -z $line ]]; then
@@ -564,6 +656,9 @@ revalidate_plan_inputs() {
             return 1
         fi
     fi
+    if [[ $op = install ]]; then
+        validate_agent_roots || return 1
+    fi
     if [[ $op = install && $c = 1 && -s $codex_dir/AGENTS.override.md ]]; then
         fail "Stale plan: review Codex global override"
         return 1
@@ -583,7 +678,7 @@ revalidate_plan_inputs() {
     for ((idx=0; idx<unchanged_count; idx++)); do
         p=${unchanged_paths[idx]}
         if ! inspect_file "$p" || [[ $present != 1 || $f_id != "${unchanged_identities[idx]}" ||
-            $f_digest != "${unchanged_hashes[idx]}" ]]; then
+            $f_digest != "${unchanged_hashes[idx]}" || $f_mode != "${unchanged_modes[idx]}" ]]; then
             fail "Stale plan: destination changed $p"
             return 1
         fi
@@ -917,6 +1012,25 @@ render_openai_policy() {
         *) return 1 ;;
     esac
 }
+frontmatter_has_user_invocable_false() {
+    printf %s "$1" | LC_ALL=C awk '
+        BEGIN { found = 0; closed = 0 }
+        NR==1 { next }
+        closed { next }
+        /^---$/ { closed = 1; next }
+        /^user-invocable:[[:space:]]*/ {
+            v = $0
+            sub(/^user-invocable:[[:space:]]*/, "", v)
+            sub(/[[:space:]]*(#.*)?$/, "", v)
+            if ((substr(v,1,1)=="\"" && substr(v,length(v),1)=="\"") ||
+                (substr(v,1,1)=="\047" && substr(v,length(v),1)=="\047")) {
+                v = substr(v, 2, length(v)-2)
+            }
+            if (tolower(v) == "false") found = 1
+            next
+        }
+        END { exit (found ? 0 : 1) }'
+}
 render_claude_skill_doc() {
     local doc=$1 pol=$2 rest line out= inserted=0
     case $pol in
@@ -1136,6 +1250,14 @@ plan_skills() {
 
         # Claude Code native skill root ($CLAUDE_CONFIG_DIR/skills/<name>).
         if [[ $l = 1 ]]; then
+            if [[ $name = synced ]]; then
+                fail "Skill name '$name' is reserved by Claude Code; rename skills/$name"
+                return
+            fi
+            if [[ $pol_mode = manual ]] && frontmatter_has_user_invocable_false "$doc"; then
+                fail "Skill '$name' sets user-invocable: false, which conflicts with manual invocation policy in Claude Code; update skills/$name/SKILL.md or config/skill-policies.conf"
+                return
+            fi
             if [[ " $installed_claude_skills " != *" $name "* ]]; then
                 claude_skills_to_install="${claude_skills_to_install:+$claude_skills_to_install }$name"
                 if [[ " $skills_to_install " != *" $name "* ]]; then
@@ -1353,7 +1475,8 @@ run() {
     selection_override=0; selected_skills=; registry_changed=0; selection_cancelled=0
     branch_switched=0; installed_ver=; installed_branch=; installed_rev=; doctor_drift=0
     plan_src_paths=(); plan_src_hashes=(); plan_src_identities=(); plan_src_count=0
-    unchanged_paths=(); unchanged_hashes=(); unchanged_identities=(); unchanged_count=0
+    unchanged_paths=(); unchanged_hashes=(); unchanged_identities=(); unchanged_modes=(); unchanged_count=0
+    no_cli_deselect=0
     orig_meta_present=0; orig_meta_bytes=; orig_meta_identity=; orig_meta_digest=; orig_meta_mode=; orig_skills_listing=
     if [[ $op = install ]]; then
         while [[ $# -gt 0 ]]; do
@@ -1410,17 +1533,12 @@ run() {
     base=$HOME/.agentkit; meta=$base/manifest.tsv; lock=$base/.lock
     codex_dir=${CODEX_HOME:-$HOME/.codex}
     claude_dir=${CLAUDE_CONFIG_DIR:-$HOME/.claude}
-    [[ $codex_dir != "$HOME/.gemini" && $codex_dir != "$HOME/.agents" && $codex_dir != "$base"* ]] ||
-        { fail "Use a separate CODEX_HOME"; exit 1; }
-    [[ $claude_dir != "$HOME/.gemini" && $claude_dir != "$HOME/.agents" && $claude_dir != "$codex_dir" &&
-       $claude_dir != "$base"* && $claude_dir != "$codex_dir"/* && $codex_dir != "$claude_dir"/* &&
-       $claude_dir != "$HOME/.agents"/* && $claude_dir != "$HOME/.gemini"/* ]] ||
-        { fail "Use a separate CLAUDE_CONFIG_DIR"; exit 1; }
     for tool in git awk shasum stat cat cmp cp mv mkdir rm rmdir mktemp chmod date cut dirname uname ls; do
         command -v "$tool" >/dev/null || fail "Install missing $tool"
     done
     [[ $(uname) = Darwin ]] || fail "Use macOS"
     [[ $errors = 0 ]] || exit 1
+    validate_agent_roots || exit 1
     pass "macOS $(uname -m), Bash $BASH_VERSION and required utilities"
     safe "$base/backups/example" && safe "$lock" && [[ ! -e $lock ]] || { fail "Inspect runtime paths and lock"; exit 1; }
     c=0; a=0; l=0
@@ -1472,7 +1590,15 @@ run() {
         echo "Nothing installed"; return
     elif [[ $op = doctor ]]; then warn "No installation manifest"; fi
     if [[ $op = install && $c$a$l = 000 && $had = 0 ]]; then warn "No CLI available, skipping installation"; return; fi
-    if [[ $op = uninstall || $root = "$base" || ( $op = install && $c$a$l = 000 ) ]]; then source_ok=0
+    if [[ $op = uninstall || $root = "$base" ]]; then source_ok=0
+    elif [[ $op = install && $c$a$l = 000 ]]; then
+        no_cli_deselect=1
+        read_git_provenance --check-status || exit 1
+        branch=$git_branch; rev=$git_rev
+        pass "Source $branch $rev"
+        if [[ $had = 1 && $installed_branch != "$branch" ]]; then
+            branch_switched=1
+        fi
     else
         read_git_provenance --check-status || exit 1
         branch=$git_branch; rev=$git_rev
@@ -1513,19 +1639,33 @@ run() {
         fi
     fi
     prepare_skills || exit 1
+    if [[ $no_cli_deselect = 1 ]]; then
+        if [[ -n $skills_to_remove || -n $prune_candidates ]]; then
+            no_cli_deselect=2
+        else
+            # No CLI available and no explicit skill removal requested: preserve M1 read-only skip behavior.
+            source_ok=0
+            chosen=
+            branch_switched=0
+            prune_candidates=
+            prune_resources=(); prune_resource_count=0
+        fi
+    fi
     manifest=; index=0
+    local core_enabled=1
+    if [[ $no_cli_deselect = 2 ]]; then core_enabled=2; fi
     for f in "${files[@]}"; do
-        plan_file "$f" "$base/$f" 1 "${sources[index]-}"
+        plan_file "$f" "$base/$f" "$core_enabled" "${sources[index]-}"
         index=$((index+1))
     done
     helper_source=
-    if [[ $source_ok = 1 ]]; then
+    if [[ $source_ok = 1 && $no_cli_deselect != 2 ]]; then
         load "$root/$handoff_helper" && [[ $present = 1 && -n $value ]] ||
             { fail "Check source $handoff_helper"; exit 1; }
         record_plan_source "$root/$handoff_helper" "$f_digest" "$f_id" || exit 1
         helper_source=$value
     fi
-    plan_file "$handoff_helper" "$base/$handoff_helper" 1 "$helper_source"
+    plan_file "$handoff_helper" "$base/$handoff_helper" "$core_enabled" "$helper_source"
     plan_file codex "$codex_dir/AGENTS.md" "$c"
     plan_file agy "$HOME/.gemini/AGENTS.md" "$a"
     plan_file claude "$claude_dir/CLAUDE.md" "$l"
@@ -1584,14 +1724,28 @@ run() {
         if (( n || doctor_drift )); then warn "Run install --dry-run to review drift"; fi
         echo "Verify instruction loading manually in new sessions"; return
     fi
-    if [[ $op = install && $c$a$l = 000 ]]; then warn "No CLI available, skipping installation"; return; fi
+    if [[ $op = install && $c$a$l = 000 && $no_cli_deselect != 2 ]]; then warn "No CLI available, skipping installation"; return; fi
     if [[ $op = uninstall ]]; then
         queue "$meta" DELETE "" "600" "" "$orig_meta_present" "$orig_meta_identity" "$orig_meta_digest" "$orig_meta_mode"
     else
         prefix="v4"$'\t'"$branch"$'\t'"$rev"$'\t'
         if [[ $n != 0 || $previous != "$prefix"* || ${previous#*$'\n'} != "$manifest" ]]; then
             timestamp=$(date -u +%FT%TZ) && [[ -n $timestamp ]] || { fail "Cannot date manifest"; exit 1; }
-            payload="$prefix$timestamp"$'\t'"$skill_count"$'\n'"$manifest"
+            manifest_skill_count=$(printf %s "$manifest" | awk -F '\t' '
+                $1 ~ /^(skills|claude-skills)\// {
+                    split($1, p, "/")
+                    if (p[2] != "") seen[p[2]] = 1
+                }
+                END {
+                    c = 0
+                    for (k in seen) c++
+                    printf "%d", c
+                }') || { fail "Cannot count manifest skills"; exit 1; }
+            payload="$prefix$timestamp"$'\t'"$manifest_skill_count"$'\n'"$manifest"
+            if ! ( previous=$payload; manifest_skills >/dev/null ); then
+                fail "Generated manifest failed validation"
+                exit 1
+            fi
             checksum=$(hash "$payload") || { fail "Cannot hash manifest"; exit 1; }
             queue "$meta" WRITE "$checksum"$'\n'"$payload" "600" "" "$orig_meta_present" "$orig_meta_identity" "$orig_meta_digest" "$orig_meta_mode"
         else

@@ -395,14 +395,125 @@ fi
 [[ ! -e "$HOME/.agentkit/handoffs/.resolve-lock" ]]
 [[ ! -e "$HOME/.agentkit/handoffs/same-repo/main/.write-lock" ]]
 
-# Stale .resolve-lock blocks initialization cleanly with guidance.
+# M2-01: Killed waiter during .resolve-lock retry must NEVER release owner A's lock.
 mkdir -m 700 "$HOME/.agentkit/handoffs/.resolve-lock"
 stale_lock_repo="$fixture/stale-lock/repo"
 git init -qb main "$stale_lock_repo"
+(cd "$stale_lock_repo"; "$helper" save < "$fixture/draft" > "$fixture/waiter.out" 2> "$fixture/waiter.err") &
+waiter_pid=$!
+sleep 0.25
+kill -TERM "$waiter_pid" 2>/dev/null || true
+waiter_rc=0
+wait "$waiter_pid" || waiter_rc=$?
+[[ $waiter_rc != 0 ]]
+[[ -d "$HOME/.agentkit/handoffs/.resolve-lock" ]]
+# Waiter C still sees owner A's lock busy and times out cleanly.
 (cd "$stale_lock_repo"; status_is 1 "$helper" save < "$fixture/draft")
 grep -q '.resolve-lock' "$fixture/error"
 rmdir "$HOME/.agentkit/handoffs/.resolve-lock"
 
+# M2-02: Corrupted branch_id (1 hex digit flipped) fails closed instead of forking history.
+m202_repo="$fixture/m202/ticket"
+git init -qb main "$m202_repo"
+printf 'ticket original\n' > "$fixture/ticket.md"
+(cd "$m202_repo"; "$helper" save < "$fixture/ticket.md" > /dev/null)
+m202_dir="$HOME/.agentkit/handoffs/ticket/main"
+[[ -f "$m202_dir/latest.md" ]]
+cp "$m202_dir/branch.meta" "$fixture/m202-branch.meta.orig"
+sed -i '' 's/^branch_id: ./branch_id: 0/' "$m202_dir/branch.meta"
+if cmp -s "$m202_dir/branch.meta" "$fixture/m202-branch.meta.orig"; then
+    sed -i '' 's/^branch_id: ./branch_id: 1/' "$m202_dir/branch.meta"
+fi
+chmod 600 "$m202_dir/branch.meta"
+(cd "$m202_repo"; status_is 1 "$helper" show)
+grep -q 'Corrupted handoff metadata' "$fixture/error"
+(cd "$m202_repo"; status_is 1 "$helper" save < "$fixture/ticket.md")
+[[ $(find "$HOME/.agentkit/handoffs/ticket" -maxdepth 1 -mindepth 1 -type d | wc -l | tr -d ' ') = 1 ]]
+cp "$fixture/m202-branch.meta.orig" "$m202_dir/branch.meta"
+chmod 600 "$m202_dir/branch.meta"
+
+# M2-02: Missing branch.meta next to an existing v2 latest.md fails closed instead of returning 3.
+rm "$m202_dir/branch.meta"
+(cd "$m202_repo"; status_is 1 "$helper" show)
+grep -q 'Missing branch metadata' "$fixture/error"
+cp "$fixture/m202-branch.meta.orig" "$m202_dir/branch.meta"
+chmod 600 "$m202_dir/branch.meta"
+
+# M2-02: Deleting branch.meta while save holds .write-lock must fail closed (never report success with show=3).
+cd "$m202_repo"
+mkfifo "$fixture/m202-pipe"
+exec 4<> "$fixture/m202-pipe"
+"$helper" save < "$fixture/m202-pipe" 4<&- > "$fixture/m202-save.out" 2> "$fixture/m202-save.err" &
+m202_pid=$!
+for ((attempt=0; attempt<100; attempt++)); do
+    if [[ -d "$m202_dir/.write-lock" ]]; then break; fi
+    sleep 0.05
+done
+[[ -d "$m202_dir/.write-lock" ]]
+rm "$m202_dir/branch.meta"
+printf 'ticket update while meta removed\n' >&4
+exec 4>&-
+m202_rc=0
+wait "$m202_pid" || m202_rc=$?
+[[ $m202_rc = 1 ]]
+grep -q 'Missing branch metadata' "$fixture/m202-save.err"
+cp "$fixture/m202-branch.meta.orig" "$m202_dir/branch.meta"
+chmod 600 "$m202_dir/branch.meta"
+(cd "$m202_repo"; status_is 0 "$helper" show); cmp "$fixture/output" "$fixture/ticket.md"
+
+# M2-06: 7-digit backup & quarantine sequences (999999 -> 1000000) sort cleanly and never overwrite corrupt/.
+m206_repo="$fixture/m206/seqrepo"
+git init -qb main "$m206_repo"
+printf 'seq v1\n' > "$fixture/seq1.md"
+printf 'seq v2\n' > "$fixture/seq2.md"
+printf 'seq v3\n' > "$fixture/seq3.md"
+(cd "$m206_repo"; "$helper" save < "$fixture/seq1.md" > /dev/null)
+m206_dir="$HOME/.agentkit/handoffs/seqrepo/main"
+mkdir -p -m 700 "$m206_dir/backups" "$m206_dir/corrupt"
+cp "$m206_dir/latest.md" "$m206_dir/backups/999999.md"
+chmod 600 "$m206_dir/backups/999999.md"
+(cd "$m206_repo"; "$helper" save < "$fixture/seq2.md" > /dev/null)
+(cd "$m206_repo"; "$helper" save < "$fixture/seq3.md" > /dev/null)
+[[ -f "$m206_dir/backups/1000000.md" && -f "$m206_dir/backups/1000001.md" ]]
+(cd "$m206_repo"; status_is 0 "$helper" backups)
+grep -q '^Backups: 3' "$fixture/output"
+printf 'old backup\n' > "$m206_dir/corrupt/999999-backup.md"
+printf 'old quarantine\n' > "$m206_dir/corrupt/1000000-latest.md"
+chmod 600 "$m206_dir/corrupt/999999-backup.md" "$m206_dir/corrupt/1000000-latest.md"
+printf 'damaged' >> "$m206_dir/latest.md"
+(cd "$m206_repo"; status_is 5 "$helper" recover 1)
+m206_sum=$(sed -n 's/^Backup 1 checksum //p' "$fixture/output")
+(cd "$m206_repo"; status_is 0 "$helper" recover 1 --approve "$m206_sum")
+grep -qx 'old quarantine' "$m206_dir/corrupt/1000000-latest.md"
+[[ -f "$m206_dir/corrupt/1000001-latest.md" ]]
+
+# M2-09: Non-UTF-8 Git branch ref is rejected fail-closed before creating storage.
+m209_repo="$fixture/m209/nonutf8"
+git init -qb main "$m209_repo"
+git -C "$m209_repo" symbolic-ref HEAD $'refs/heads/name\xff'
+(cd "$m209_repo"; status_is 1 "$helper" save < "$fixture/draft")
+grep -q 'non-UTF-8' "$fixture/error"
+(cd "$m209_repo"; status_is 1 "$helper" show)
+[[ ! -e "$HOME/.agentkit/handoffs/nonutf8" ]]
+
+# M2-10: Read-only show returns exit 3 when all 3 candidate slots are occupied by foreign dirs,
+# while save fails cleanly; empty-slug 2nd candidate slot (<slug>-<hash8>) is also scanned.
+m210_repo="$fixture/m210/slots"
+git init -qb main "$m210_repo"
+m210_h=$(printf %s "$m210_repo" | shasum -a 256 | cut -d' ' -f1)
+mkdir -m 700 "$HOME/.agentkit/handoffs/slots" \
+    "$HOME/.agentkit/handoffs/slots-${m210_h:0:8}" \
+    "$HOME/.agentkit/handoffs/slots-$m210_h"
+(cd "$m210_repo"; status_is 3 "$helper" show)
+(cd "$m210_repo"; status_is 0 "$helper" backups)
+grep -q '^Latest: missing' "$fixture/output"
+(cd "$m210_repo"; status_is 1 "$helper" save < "$fixture/draft")
+grep -q 'Cannot allocate' "$fixture/error"
+
+mv "$HOME/.agentkit/handoffs/project-${empty_proj_h:0:8}/branch-${empty_br_h:0:8}" \
+   "$HOME/.agentkit/handoffs/project-${empty_proj_h:0:8}/branch-${empty_br_h:0:8}-${empty_br_h:0:8}"
+(cd "$empty_slug"; status_is 0 "$helper" show); cmp "$fixture/output" "$fixture/fallback.md"
+
 # Legacy directory remained completely untouched.
 [[ -f "$legacy_dir/keep.md" && $(cat "$legacy_dir/keep.md") = legacy-data ]]
-echo "PASS installed skills, human-readable handoffs, YAML metadata, stable collision resolution, concurrency, worktree/branch isolation, stale state, unsafe notes, rolling backups, explicit recovery and uninstall retention"
+echo "PASS installed skills, human-readable handoffs, YAML/UTF-8 metadata, stable collision resolution, concurrency, lock safety, 7-digit quarantine, worktree/branch isolation, stale state, unsafe notes, rolling backups, explicit recovery and uninstall retention"
