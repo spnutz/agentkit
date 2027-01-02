@@ -122,98 +122,139 @@ echo "PASS all 8 CLI availability combinations (000..111): install, idempotency,
 # ---------------------------------------------------------------------------
 # 2. M1 -> M2 upgrade (Codex + Antigravity -> adding Claude Code) + rollback + downgrade guard
 # ---------------------------------------------------------------------------
-set_clis 1 1 0
-./install.sh --non-interactive > "$t/log"
-[[ ! -e "$HOME/.claude" ]]
-grep -q '^codex	' "$HOME/.agentkit/manifest.tsv"
-grep -q '^agy	' "$HOME/.agentkit/manifest.tsv"
-assert_absent '^claude	' "$HOME/.agentkit/manifest.tsv"
-
-# Preserve pre-upgrade M1 state and test rollback on failed Claude publish.
-# Empty parent directories may remain after rollback; seed them before snapshotting
-# so the snapshot catches any unexpected files or leftover staging entries.
-set_clis 1 1 1
-mkdir -p "$HOME/.agentkit/backups" "$HOME/.claude"
-pre_upgrade=$(snapshot_state --rollback "$HOME" "$PWD/config")
-inject_publish_failure "$HOME/.claude/CLAUDE.md"
-bad ./install.sh --non-interactive
-verify_publish_failure
-backup_dir=$(sed -n 's/^.*Backup //p' "$t/log")
-verify_backup "$backup_dir" "$HOME/.agentkit/manifest.tsv"
-assert_state "$pre_upgrade" --rollback --exclude-backup "$backup_dir" "$HOME" "$PWD/config"
-[[ ! -e "$HOME/.claude/CLAUDE.md" && -z $(ls -A "$HOME/.claude") ]]
-
-# Authentic M1 (1d61285) -> M2 upgrade, post-rename rollback & M1 downgrade fail-closed guard.
+# ---------------------------------------------------------------------------
+# 2. Authentic M1 (1d61285) -> M2 upgrade, post-rename rollback, M1 downgrade guard,
+#    M2-03 SKIP revalidation, M2-07 early v3 & v4 000 deselection, M2-14 Active CLIs
+# ---------------------------------------------------------------------------
 if git -C "$src_repo" cat-file -e 1d61285^{commit} 2>/dev/null; then
     m1_dir="$t/m1-checkout"
-    m1_home="$t/m1-home"
-    mkdir -p "$m1_dir" "$m1_home"
+    mkdir -p "$m1_dir"
     git -C "$src_repo" archive 1d61285 | tar -x -C "$m1_dir"
     git -C "$m1_dir" init -qb main
     printf '%s\n' agentkit-handoff agentkit-resume > "$m1_dir/config/skills.conf"
-    set_clis 1 1 0
-    (cd "$m1_dir" && HOME="$m1_home" ./install.sh --non-interactive > "$t/log")
-    # Pre-existing CRLF user CLAUDE.md with mode 0640 and no trailing newline.
-    mkdir -p -m 700 "$m1_home/.claude" "$m1_home/.agentkit/backups"
-    printf 'user line 1\r\nuser line 2' > "$m1_home/.claude/CLAUDE.md"
-    chmod 640 "$m1_home/.claude/CLAUDE.md"
-    cp "$m1_home/.claude/CLAUDE.md" "$t/m1-claude-orig"
-    cp "$m1_home/.agentkit/manifest.tsv" "$t/m1-manifest-orig"
 
-    # Inject post-rename failure on Claude agentkit-resume/SKILL.md during authentic M1 -> M2 upgrade.
+    # Install authentic M1 (1d61285) directly into $HOME (110) with pre-existing CRLF 0640 CLAUDE.md.
+    set_clis 1 1 0
+    (cd "$m1_dir" && ./install.sh --non-interactive > "$t/log")
+    [[ ! -e "$HOME/.claude" ]]
+    mkdir -p -m 700 "$HOME/.claude" "$HOME/.agentkit/backups"
+    printf 'user line 1\r\nuser line 2' > "$HOME/.claude/CLAUDE.md"
+    chmod 640 "$HOME/.claude/CLAUDE.md"
+    cp "$HOME/.claude/CLAUDE.md" "$t/m1-claude-orig"
+    cp "$HOME/.agentkit/manifest.tsv" "$t/m1-manifest-orig"
+    cp "$HOME/.agentkit/scripts/common.sh" "$t/m1-common-orig"
+    cp "$HOME/.agentkit/scripts/handoff.sh" "$t/m1-handoff-orig"
+
+    # M2-11: Inject post-rename failure on Claude agentkit-resume/SKILL.md on the authentic M1 HOME.
     set_clis 1 1 1
-    mkdir -p -m 700 "$m1_home/.claude/skills/agentkit-handoff" "$m1_home/.claude/skills/agentkit-resume"
-    m1_snap=$(snapshot_state --rollback "$m1_home" "$PWD/config")
-    # inject_post_rename_error checks HOME=$TMPDIR/home, so run against real $HOME via sub-fixture check below
-    # and run authentic M1 -> M2 upgrade directly on $m1_home.
-    HOME="$m1_home" ./install.sh --non-interactive > "$t/log"
-    grep -q "^UNCHANGED $m1_home/.codex/AGENTS.md" "$t/log"
-    grep -q "^UNCHANGED $m1_home/.gemini/AGENTS.md" "$t/log"
-    grep -q "^UPDATE $m1_home/.claude/CLAUDE.md" "$t/log"
-    grep -q "^CREATE $m1_home/.claude/skills/agentkit-handoff/SKILL.md" "$t/log"
-    [[ $(stat -f %Lp "$m1_home/.claude/CLAUDE.md") = 640 ]]
-    HOME="$m1_home" "$m1_home/.agentkit/scripts/doctor.sh" > "$t/log"
+    mkdir -p -m 700 "$HOME/.claude/skills/agentkit-handoff" "$HOME/.claude/skills/agentkit-resume"
+    m1_snap=$(snapshot_state --rollback "$HOME" "$PWD/config")
+    inject_post_rename_error "$HOME/.claude/skills/agentkit-resume/SKILL.md"
+    bad ./install.sh --non-interactive
+    verify_publish_failure
+    backup_dir=$(sed -n 's/^.*Backup //p' "$t/log")
+    assert_state "$m1_snap" --rollback --exclude-backup "$backup_dir" "$HOME" "$PWD/config"
+    cmp "$t/m1-claude-orig" "$HOME/.claude/CLAUDE.md"
+    [[ $(stat -f %Lp "$HOME/.claude/CLAUDE.md") = 640 ]]
+    cmp "$t/m1-manifest-orig" "$HOME/.agentkit/manifest.tsv"
+    cmp "$t/m1-common-orig" "$HOME/.agentkit/scripts/common.sh"
+    cmp "$t/m1-handoff-orig" "$HOME/.agentkit/scripts/handoff.sh"
+
+    # M2-11: Also inject post-rename failure on manifest.tsv during authentic M1 -> M2 upgrade.
+    inject_post_rename_error "$HOME/.agentkit/manifest.tsv"
+    bad ./install.sh --non-interactive
+    verify_publish_failure
+    backup_dir2=$(sed -n 's/^.*Backup //p' "$t/log")
+    rm -rf "$backup_dir"
+    assert_state "$m1_snap" --rollback --exclude-backup "$backup_dir2" "$HOME" "$PWD/config"
+    cmp "$t/m1-claude-orig" "$HOME/.claude/CLAUDE.md"
+    [[ $(stat -f %Lp "$HOME/.claude/CLAUDE.md") = 640 ]]
+    cmp "$t/m1-manifest-orig" "$HOME/.agentkit/manifest.tsv"
+    rm -rf "$backup_dir2"
+
+    # Now apply the authentic M1 -> M2 upgrade cleanly.
+    ./install.sh --non-interactive > "$t/log"
+    grep -q "^UNCHANGED $HOME/.codex/AGENTS.md" "$t/log"
+    grep -q "^UNCHANGED $HOME/.gemini/AGENTS.md" "$t/log"
+    grep -q "^UNCHANGED $HOME/.agents/skills/agentkit-handoff/agents/openai.yaml" "$t/log"
+    grep -q "^UPDATE $HOME/.agents/skills/agentkit-handoff/SKILL.md" "$t/log"
+    grep -q "^UPDATE $HOME/.claude/CLAUDE.md" "$t/log"
+    grep -q "^CREATE $HOME/.claude/skills/agentkit-handoff/SKILL.md" "$t/log"
+    [[ $(stat -f %Lp "$HOME/.claude/CLAUDE.md") = 640 ]]
+    ./scripts/doctor.sh > "$t/log"
+    grep -q '^Summary: .*0 failures' "$t/log"
+    "$HOME/.agentkit/scripts/doctor.sh" > "$t/log"
     grep -q '^Summary: .*0 failures' "$t/log"
 
     # Authentic M1 (1d61285) installer, dry-run, doctor, and uninstall MUST fail closed with zero mutations.
-    m2_snap=$(snapshot_state "$m1_home")
+    m2_snap=$(snapshot_state "$HOME")
     for m1_cmd in "./install.sh --non-interactive" "./install.sh --dry-run" "./scripts/doctor.sh" "./uninstall.sh"; do
         m1_rc=0
-        (cd "$m1_dir" && HOME="$m1_home" $m1_cmd > "$t/log" 2>&1) || m1_rc=$?
+        (cd "$m1_dir" && $m1_cmd > "$t/log" 2>&1) || m1_rc=$?
         [[ $m1_rc = 1 ]]
         grep -q 'corrupt manifest' "$t/log"
-        assert_state "$m2_snap" "$m1_home"
+        assert_state "$m2_snap" "$HOME"
     done
-    HOME="$m1_home" ./uninstall.sh > "$t/log"
-    cmp "$t/m1-claude-orig" "$m1_home/.claude/CLAUDE.md"
-    [[ $(stat -f %Lp "$m1_home/.claude/CLAUDE.md") = 640 ]]
+
+    # M2-15: Codex-only M1 install with an unrelated symlink ~/.claude -> ~/dot must pass M2 doctor & uninstall.
+    m15_home="$t/m15-home"
+    mkdir -p "$m15_home/dot"
+    ln -s "$m15_home/dot" "$m15_home/.claude"
+    set_clis 1 0 0
+    (cd "$m1_dir" && HOME="$m15_home" ./install.sh --non-interactive > "$t/log")
+    HOME="$m15_home" ./scripts/doctor.sh > "$t/log"
+    grep -q '^Summary: .*0 failures' "$t/log"
+    HOME="$m15_home" ./uninstall.sh > "$t/log"
+    [[ -L "$m15_home/.claude" && ! -e "$m15_home/.agentkit/manifest.tsv" ]]
+    # Fresh M2 Codex-only install with symlink ~/.claude must also succeed cleanly.
+    HOME="$m15_home" ./install.sh --non-interactive > "$t/log"
+    HOME="$m15_home" "$m15_home/.agentkit/scripts/doctor.sh" > "$t/log"
+    grep -q '^Summary: .*0 failures' "$t/log"
+    HOME="$m15_home" ./uninstall.sh > "$t/log"
+    [[ -L "$m15_home/.claude" ]]
+
+    # Clean up CRLF user CLAUDE.md before continuing on $HOME.
+    set_clis 1 1 1
+    ./uninstall.sh > "$t/log"
+    cmp "$t/m1-claude-orig" "$HOME/.claude/CLAUDE.md"
+    [[ $(stat -f %Lp "$HOME/.claude/CLAUDE.md") = 640 ]]
+    rm -rf "$HOME/.claude" "$HOME/.agentkit/backups"
+    ./install.sh --non-interactive > "$t/log"
+else
+    echo "SKIP authentic M1 (1d61285) cross-version block (commit unavailable)"
+    set_clis 1 1 0
+    ./install.sh --non-interactive > "$t/log"
+    set_clis 1 1 1
+    ./install.sh --non-interactive > "$t/log"
 fi
 
-# Post-rename failure rollback on Claude agentkit-resume/SKILL.md during M1 -> M2 transition.
+# M2-07: Early v3 fixture (without scripts/handoff.sh) explicitly deselecting a skill under 000.
+v3_home="$t/v3-000-home"
+mkdir "$v3_home"
 set_clis 1 1 0
-./install.sh --non-interactive > "$t/log"
+HOME="$v3_home" ./install.sh --non-interactive > "$t/log"
+rm "$v3_home/.agentkit/scripts/handoff.sh"
+tail -n +2 "$v3_home/.agentkit/manifest.tsv" | awk 'BEGIN {FS=OFS="\t"} NR==1 {$1="v3"; print; next} $1!="scripts/handoff.sh" {NF=6; print}' > "$t/v3-payload"
+write_manifest "$t/v3-payload" "$v3_home/.agentkit/manifest.tsv"
+HOME="$v3_home" "$v3_home/.agentkit/scripts/doctor.sh" > "$t/log"
+grep -q '^Summary: .*0 failures' "$t/log"
+set_clis 0 0 0
+printf 'agentkit-handoff\n' > config/skills.conf
+HOME="$v3_home" ./install.sh --non-interactive > "$t/log"
+[[ ! -e "$v3_home/.agents/skills/agentkit-resume/SKILL.md" ]]
+[[ -f "$v3_home/.agents/skills/agentkit-handoff/SKILL.md" ]]
+[[ -x "$v3_home/.agentkit/scripts/handoff.sh" ]]
+v3_after=$(snapshot_state "$v3_home")
+HOME="$v3_home" ./install.sh --non-interactive > "$t/log"
+grep -q 'No CLI available, skipping installation' "$t/log"
+assert_state "$v3_after" "$v3_home"
+HOME="$v3_home" "$v3_home/.agentkit/scripts/doctor.sh" > "$t/log"
+grep -q '^Summary: .*0 failures' "$t/log"
+HOME="$v3_home" ./scripts/doctor.sh > "$t/log"
+grep -q '^Summary: .*0 failures' "$t/log"
+HOME="$v3_home" ./uninstall.sh > "$t/log"
+printf '%s\n' agentkit-handoff agentkit-resume > config/skills.conf
 set_clis 1 1 1
-mkdir -p "$HOME/.agentkit/backups" "$HOME/.claude/skills/agentkit-handoff" "$HOME/.claude/skills/agentkit-resume"
-post_snap=$(snapshot_state --rollback "$HOME" "$PWD/config")
-inject_post_rename_error "$HOME/.claude/skills/agentkit-resume/SKILL.md"
-bad ./install.sh --non-interactive
-verify_publish_failure
-backup_dir=$(sed -n 's/^.*Backup //p' "$t/log")
-assert_state "$post_snap" --rollback --exclude-backup "$backup_dir" "$HOME" "$PWD/config"
-[[ ! -e "$HOME/.claude/CLAUDE.md" && ! -e "$HOME/.claude/skills/agentkit-resume/SKILL.md" ]]
-rm -rf "$HOME/.claude"
-
-# Now apply the M1 -> M2 upgrade cleanly.
-./install.sh --non-interactive > "$t/log"
-grep -q "^UNCHANGED $HOME/.codex/AGENTS.md" "$t/log"
-grep -q "^UNCHANGED $HOME/.gemini/AGENTS.md" "$t/log"
-grep -q "^UNCHANGED $HOME/.agents/skills/agentkit-handoff/SKILL.md" "$t/log"
-grep -q "^CREATE $HOME/.claude/CLAUDE.md" "$t/log"
-grep -q "^CREATE $HOME/.claude/skills/agentkit-handoff/SKILL.md" "$t/log"
-./scripts/doctor.sh > "$t/log"
-grep -q '^Summary: .*0 failures' "$t/log"
-"$HOME/.agentkit/scripts/doctor.sh" > "$t/log"
-grep -q '^Summary: .*0 failures' "$t/log"
 
 # M2-03: Concurrent edit to SKIPped targets (Claude skill, shared skill, global block) under .lock MUST abort.
 cp shared/rules/general.md "$t/general.orig"
@@ -329,8 +370,8 @@ bad ./install.sh --non-interactive
 grep -q 'Check skills/bad-frontmatter/SKILL.md' "$t/log"
 rm -rf skills/bad-frontmatter
 
-# M2-08: Claude-specific conflicts: user-invocable: false + manual policy, and reserved skill name 'synced'.
-mkdir -p skills/user-inv-conflict skills/synced
+# M2-08: Claude-specific conflicts: inline & multiline user-invocable: false + manual policy, and reserved skill name 'synced'.
+mkdir -p skills/user-inv-conflict skills/user-inv-multiline skills/synced
 cat > skills/user-inv-conflict/SKILL.md <<'EOF'
 ---
 name: user-inv-conflict
@@ -339,6 +380,15 @@ user-invocable: false
 allowed-tools: Read
 metadata:
   owner: agentkit
+---
+Body.
+EOF
+cat > skills/user-inv-multiline/SKILL.md <<'EOF'
+---
+name: user-inv-multiline
+description: Multiline user-invocable check.
+user-invocable:
+  false
 ---
 Body.
 EOF
@@ -352,7 +402,11 @@ EOF
 printf '%s\n' agentkit-handoff agentkit-resume user-inv-conflict > config/skills.conf
 bad ./install.sh --non-interactive
 grep -q 'user-invocable: false' "$t/log"
-# Native policy allows user-invocable: false in Claude and preserves extra metadata.
+printf '%s\n' agentkit-handoff agentkit-resume user-inv-multiline > config/skills.conf
+bad ./install.sh --non-interactive
+grep -q 'unsupported or multiline user-invocable' "$t/log"
+# Native policy allows single-line user-invocable: false in Claude and preserves extra metadata.
+printf '%s\n' agentkit-handoff agentkit-resume user-inv-conflict > config/skills.conf
 printf 'user-inv-conflict native\n' >> config/skill-policies.conf
 ./install.sh --non-interactive > "$t/log"
 grep -qx 'allowed-tools: Read' "$HOME/.claude/skills/user-inv-conflict/SKILL.md"
@@ -370,7 +424,7 @@ HOME="$synced_home" ./install.sh --non-interactive > "$t/log"
 set_clis 1 1 1
 printf '%s\n' agentkit-handoff agentkit-resume > config/skills.conf
 ./install.sh --non-interactive > "$t/log"
-rm -rf skills/user-inv-conflict skills/synced
+rm -rf skills/user-inv-conflict skills/user-inv-multiline skills/synced
 sed -i '' '/^user-inv-conflict /d' config/skill-policies.conf
 
 # Dry-run verifies Claude publish ordering (supporting resources before SKILL.md).
@@ -458,23 +512,38 @@ printf 'Extra rule\n' > "$custom_claude/rules/extra.md"
 printf 'Local override\n' > "$custom_claude/CLAUDE.local.md"
 printf 'personal skill\n' > "$custom_claude/skills/unmanaged-skill/SKILL.md"
 
-# M2-04 & M2-05: Collision checks (including APFS case-insensitive aliases) and control-byte rejection.
+# M2-04a, M2-04b & M2-05: Collision checks (APFS case/Unicode NFC-NFD aliases, ~/.agentkit* prefix) and control-byte rejection.
 for bad_dir in \
     "$HOME/.gemini" "$HOME/.GEMINI" \
     "$HOME/.agents" "$HOME/.AGENTS" \
     "$HOME/.codex" "$HOME/.CODEX" \
     "$HOME/.agentkit" "$HOME/.AGENTKIT" "$HOME/.AGENTKIT/sub" \
+    "$HOME/.agentkit-backup" "$HOME/.AGENTKIT-backup" \
     "$HOME/.codex/sub" \
     "$HOME/"$'claude\001'; do
+    bad env CLAUDE_CONFIG_DIR="$bad_dir" ./install.sh --dry-run
+    grep -q 'Use a separate CLAUDE_CONFIG_DIR' "$t/log"
     bad env CLAUDE_CONFIG_DIR="$bad_dir" ./install.sh --non-interactive
     grep -q 'Use a separate CLAUDE_CONFIG_DIR' "$t/log"
 done
-for bad_codex in "$HOME/.GEMINI" "$HOME/.AGENTS" "$HOME/.AGENTKIT" "$HOME/.CLAUDE" "$HOME/"$'codex\001'; do
+for bad_codex in \
+    "$HOME/.GEMINI" "$HOME/.AGENTS" "$HOME/.AGENTKIT" \
+    "$HOME/.agentkit-backup" "$HOME/.AGENTKIT-backup" \
+    "$HOME/.CLAUDE" "$HOME/"$'codex\001'; do
+    bad env CODEX_HOME="$bad_codex" ./install.sh --dry-run
+    grep -q 'Use a separate CODEX_HOME' "$t/log"
     bad env CODEX_HOME="$bad_codex" ./install.sh --non-interactive
     grep -q 'Use a separate CODEX_HOME' "$t/log"
 done
+# M2-04a: Unicode NFC vs NFD and Unicode case-folding aliases on APFS must be rejected before creating directories.
+bad env CODEX_HOME="$HOME/"$'caf\xc3\xa9' CLAUDE_CONFIG_DIR="$HOME/"$'cafe\xcc\x81' ./install.sh --dry-run
+grep -q 'Use a separate CLAUDE_CONFIG_DIR' "$t/log"
+bad env CODEX_HOME="$HOME/"$'caf\xc3\xa9' CLAUDE_CONFIG_DIR="$HOME/"$'cafe\xcc\x81' ./install.sh --non-interactive
+grep -q 'Use a separate CLAUDE_CONFIG_DIR' "$t/log"
+bad env CODEX_HOME="$HOME/"$'\xc3\x84cfg' CLAUDE_CONFIG_DIR="$HOME/"$'\xc3\xa4cfg' ./install.sh --non-interactive
+grep -q 'Use a separate CLAUDE_CONFIG_DIR' "$t/log"
 # Verify zero files were created in HOME/.agentkit or HOME/.agents by any rejected config path above.
-[[ ! -e "$HOME/.agentkit/manifest.tsv" && ! -e "$HOME/.agentkit/CLAUDE.md" ]]
+[[ ! -e "$HOME/.agentkit/manifest.tsv" && ! -e "$HOME/.agentkit/CLAUDE.md" && ! -e "$HOME/"$'caf\xc3\xa9' ]]
 
 # Unmanaged skill collision blocks installation without overwriting.
 mkdir -p skills/unmanaged-skill

@@ -23,8 +23,23 @@ has_no_cntrl() {
     [[ $1 != *[[:cntrl:]]* ]]
 }
 
-valid_utf8() {
-    printf %s "$1" | iconv -f UTF-8 -t UTF-8 >/dev/null 2>&1
+valid_yaml_utf8() {
+    has_no_cntrl "$1" || return 1
+    printf %s "$1" | iconv -f UTF-8 -t UTF-8 >/dev/null 2>&1 || return 1
+    printf %s "$1" | LC_ALL=C od -An -v -tx1 | LC_ALL=C awk '
+        {
+            for (i=1; i<=NF; i++) b[++n] = tolower($i)
+        }
+        END {
+            for (i=1; i<=n; i++) {
+                x = b[i]
+                if (x ~ /^(0[0-9a-f]|1[0-9a-f]|7f)$/) exit 1
+                if (x == "c2" && i < n && b[i+1] ~ /^[89][0-9a-f]$/) exit 1
+                if (x == "e2" && i + 1 < n && b[i+1] == "80" && (b[i+2] == "a8" || b[i+2] == "a9")) exit 1
+                if (x == "ef" && i + 1 < n && b[i+1] == "bf" && (b[i+2] == "be" || b[i+2] == "bf")) exit 1
+            }
+            exit 0
+        }'
 }
 
 valid_yaml_quoted() {
@@ -80,16 +95,16 @@ root=$(git rev-parse --show-toplevel && printf .) || die "Run inside a Git workt
 root=${root%$'\n.'}
 root=$(cd "$root" && pwd -P && printf .) || die "Cannot resolve the Git worktree"
 root=${root%$'\n.'}
-safe "$root" && has_no_cntrl "$root" && valid_utf8 "$root" || die "Unsafe or non-UTF-8 Git worktree path"
+safe "$root" && valid_yaml_utf8 "$root" || die "Unsafe or non-UTF-8/non-YAML Git worktree path"
 ref=$(git -C "$root" symbolic-ref -q HEAD) || die "Check out a named branch"
 [[ $ref = refs/heads/* ]] || die "Check out a named branch"
 branch_name=${ref#refs/heads/}
-[[ -n $branch_name ]] && has_no_cntrl "$branch_name" && valid_utf8 "$branch_name" ||
-    die "Unsafe or non-UTF-8 Git branch name"
+[[ -n $branch_name ]] && valid_yaml_utf8 "$branch_name" ||
+    die "Unsafe or non-UTF-8/non-YAML Git branch name"
 
 project_name=$(basename "$root")
-[[ -n $project_name && $project_name != / ]] && has_no_cntrl "$project_name" && valid_utf8 "$project_name" ||
-    die "Cannot determine valid UTF-8 project name"
+[[ -n $project_name && $project_name != / ]] && valid_yaml_utf8 "$project_name" ||
+    die "Cannot determine valid UTF-8/YAML project name"
 project_hash=$(hash "$root") && branch_hash=$(hash "$ref") || die "Cannot identify the worktree and branch"
 project_short=${project_hash:0:8}
 branch_short=${branch_hash:0:8}
@@ -149,6 +164,19 @@ is_v2_note_header() {
     [[ $hdr = ---$'\n'"format: agentkit-handoff-v2" ]]
 }
 
+has_v2_branch_evidence() {
+    local bdir=$1 bf
+    [[ -d $bdir && ! -L $bdir ]] || return 1
+    if is_v2_note_header "$bdir/latest.md"; then return 0; fi
+    if [[ -d $bdir/backups && ! -L $bdir/backups ]]; then
+        for bf in "$bdir"/backups/*.md; do
+            [[ -f $bf && ! -L $bf ]] || continue
+            if is_v2_note_header "$bf"; then return 0; fi
+        done
+    fi
+    return 1
+}
+
 # Validate a candidate slot directory and its identity metadata file.
 # Returns:
 #   0  - directory exists and belongs to our exact identity
@@ -174,13 +202,14 @@ check_meta_slot() {
     safe "$mf" || { meta_problem="Unsafe handoff metadata path: $mf"; return 1; }
     if [[ ! -e $mf && ! -L $mf ]]; then
         # Detect v2 handoff directories whose metadata was removed instead of silently forking.
-        if [[ $meta_name = branch.meta ]] && is_v2_note_header "$dir/latest.md"; then
+        if [[ $meta_name = branch.meta ]] && has_v2_branch_evidence "$dir"; then
             meta_problem="Missing branch metadata for existing v2 handoff: $dir"
             return 1
         fi
         if [[ $meta_name = worktree.meta ]]; then
-            for child in "$dir"/*/branch.meta; do
-                if [[ -e $child || -L $child ]]; then
+            for child in "$dir"/*; do
+                [[ -d $child && ! -L $child ]] || continue
+                if [[ -e $child/branch.meta || -L $child/branch.meta ]] || has_v2_branch_evidence "$child"; then
                     meta_problem="Missing worktree metadata for existing v2 handoff directory: $dir"
                     return 1
                 fi
@@ -214,8 +243,8 @@ check_meta_slot() {
     fi
     decoded=$(yaml_unquote "$val_val") || { meta_problem="Cannot decode handoff metadata value: $mf"; return 1; }
     decoded=${decoded%.}
-    if ! has_no_cntrl "$decoded" || ! valid_utf8 "$decoded"; then
-        meta_problem="Invalid or non-UTF-8 handoff metadata value: $mf"
+    if ! valid_yaml_utf8 "$decoded"; then
+        meta_problem="Invalid or non-UTF-8/non-YAML handoff metadata value: $mf"
         return 1
     fi
     if [[ $id_key = worktree_id ]]; then
@@ -758,14 +787,18 @@ do_save() {
     if [[ -n $original ]]; then
         [[ $(identity "$note") = "$original" ]] || die "Handoff changed while saving"
         add_backup
+        [[ $(git_state) = "$state" ]] || die "Git state changed while saving the handoff"
+        private_storage
         [[ $(identity "$note") = "$original" ]] || die "Handoff changed while saving"
         mv "$tmp" "$note"
         tmp=
+        parse_note "$note" && [[ $note_sum = "$sum" ]] || die "Saved handoff failed verification"
         prune_backups
     else
         mv -n "$tmp" "$note"
         [[ ! -e $tmp ]] || die "Handoff appeared while saving"
         tmp=
+        parse_note "$note" && [[ $note_sum = "$sum" ]] || die "Saved handoff failed verification"
     fi
     printf 'Saved handoff for %s (%s)\n' "$branch_name" "$note"
 }

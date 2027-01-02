@@ -487,14 +487,71 @@ m206_sum=$(sed -n 's/^Backup 1 checksum //p' "$fixture/output")
 grep -qx 'old quarantine' "$m206_dir/corrupt/1000000-latest.md"
 [[ -f "$m206_dir/corrupt/1000001-latest.md" ]]
 
-# M2-09: Non-UTF-8 Git branch ref is rejected fail-closed before creating storage.
+# M2-02a: Removing BOTH worktree.meta and branch.meta while v2 latest.md remains MUST fail closed (no history fork).
+hh_repo="$fixture/m202a/hh-repo"
+git init -qb main "$hh_repo"
+printf 'first\n' > "$fixture/hh-first.md"
+printf 'second\n' > "$fixture/hh-second.md"
+(cd "$hh_repo"; "$helper" save < "$fixture/hh-first.md" > /dev/null)
+mv "$HOME/.agentkit/handoffs/hh-repo/worktree.meta" "$fixture/hh-wt.meta"
+mv "$HOME/.agentkit/handoffs/hh-repo/main/branch.meta" "$fixture/hh-br.meta"
+(cd "$hh_repo"; status_is 1 "$helper" show)
+grep -q 'Missing worktree metadata' "$fixture/error"
+(cd "$hh_repo"; status_is 1 "$helper" save < "$fixture/hh-second.md")
+hh_hash=$(printf %s "$hh_repo" | shasum -a 256 | cut -d' ' -f1)
+[[ ! -e "$HOME/.agentkit/handoffs/hh-repo-${hh_hash:0:8}" ]]
+mv "$fixture/hh-wt.meta" "$HOME/.agentkit/handoffs/hh-repo/worktree.meta"
+mv "$fixture/hh-br.meta" "$HOME/.agentkit/handoffs/hh-repo/main/branch.meta"
+
+# M2-02b: Deleting branch.meta during add_backup copy MUST abort save and preserve original latest.md.
+b2_repo="$fixture/m202b/b2-repo"
+git init -qb main "$b2_repo"
+printf 'one\n' > "$fixture/b2-one.md"
+printf 'two\n' > "$fixture/b2-two.md"
+(cd "$b2_repo"; "$helper" save < "$fixture/b2-one.md" > /dev/null)
+b2_dir="$HOME/.agentkit/handoffs/b2-repo/main"
+cp "$b2_dir/branch.meta" "$fixture/b2-br.meta"
+cat > "$fixture/bin/cp" <<MOCK
+#!/bin/bash
+/bin/cp "\$@" || exit \$?
+case "\${!#}" in
+    */backups/.new.*) rm -f "$b2_dir/branch.meta" ;;
+esac
+MOCK
+chmod 755 "$fixture/bin/cp"
+(cd "$b2_repo"; status_is 1 "$helper" save < "$fixture/b2-two.md")
+rm -f "$fixture/bin/cp"
+grep -q 'Missing branch metadata' "$fixture/error"
+cp "$fixture/b2-br.meta" "$b2_dir/branch.meta"
+chmod 600 "$b2_dir/branch.meta"
+(cd "$b2_repo"; status_is 0 "$helper" show); cmp "$fixture/output" "$fixture/b2-one.md"
+
+# M2-09: Non-UTF-8 and YAML-forbidden Unicode refs (C1 U+0080, U+FFFE) fail closed; valid Thai/special YAML parses cleanly.
 m209_repo="$fixture/m209/nonutf8"
 git init -qb main "$m209_repo"
-git -C "$m209_repo" symbolic-ref HEAD $'refs/heads/name\xff'
-(cd "$m209_repo"; status_is 1 "$helper" save < "$fixture/draft")
-grep -q 'non-UTF-8' "$fixture/error"
-(cd "$m209_repo"; status_is 1 "$helper" show)
+for bad_ref in $'refs/heads/name\xff' $'refs/heads/a\xc2\x80b' $'refs/heads/a\xef\xbf\xbeb'; do
+    git -C "$m209_repo" symbolic-ref HEAD "$bad_ref"
+    (cd "$m209_repo"; status_is 1 "$helper" save < "$fixture/draft")
+    grep -q 'non-UTF-8/non-YAML' "$fixture/error"
+    (cd "$m209_repo"; status_is 1 "$helper" show)
+done
 [[ ! -e "$HOME/.agentkit/handoffs/nonutf8" ]]
+if command -v /usr/bin/ruby >/dev/null 2>&1; then
+    thai_repo="$fixture/m209/โปรเจกต์ \"q\": #1"
+    git init -qb 'feat/ไทย#1' "$thai_repo"
+    printf 'thai yaml body\n' > "$fixture/thai.md"
+    (cd "$thai_repo"; "$helper" save < "$fixture/thai.md" > /dev/null)
+    thai_note=$(find "$HOME/.agentkit/handoffs" -path '*/feat-1/latest.md' -type f)
+    [[ -f $thai_note ]]
+    /usr/bin/ruby -E UTF-8 -ryaml -e '
+        d = YAML.load_file(ARGV[0])
+        raise "bad format" unless d["format"] == "agentkit-handoff-v2"
+        raise "bad branch" unless d["branch"] == ARGV[3]
+        w = YAML.load_file(ARGV[1])
+        b = YAML.load_file(ARGV[2])
+        raise "bad meta" unless w["worktree"] == d["worktree"] && b["branch"] == d["branch"]
+    ' "$thai_note" "$(dirname "$(dirname "$thai_note")")/worktree.meta" "$(dirname "$thai_note")/branch.meta" 'feat/ไทย#1'
+fi
 
 # M2-10: Read-only show returns exit 3 when all 3 candidate slots are occupied by foreign dirs,
 # while save fails cleanly; empty-slug 2nd candidate slot (<slug>-<hash8>) is also scanned.

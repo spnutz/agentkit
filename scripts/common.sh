@@ -44,6 +44,14 @@ safe() {
         p=${p%/*}; p=${p:-/}
     done
 }
+manifest_has_key() {
+    local target=$1
+    [[ -n ${previous:-} ]] || return 1
+    printf %s "$previous" | MANIFEST_LOOKUP_KEY=$target awk -F '\t' '
+        BEGIN { found = 0 }
+        NR>1 && $1 == ENVIRON["MANIFEST_LOOKUP_KEY"] { found = 1 }
+        END { exit (found ? 0 : 1) }'
+}
 canonical_root_key() {
     local p=$1 anc=$1 tail= phys low
     root_canon_low=; root_dev_ino=
@@ -61,7 +69,9 @@ canonical_root_key() {
     else
         phys="$phys$tail"
     fi
-    low=$(printf %s "$phys" | LC_ALL=C awk '{print tolower($0)}') || return 1
+    # Normalize Unicode to APFS NFD (UTF-8-MAC) and case-fold under UTF-8 locale.
+    low=$(printf %s "$phys" | iconv -f UTF-8 -t UTF-8-MAC | LC_ALL=en_US.UTF-8 awk '{print tolower($0)}') || return 1
+    [[ -n $low ]] || return 1
     root_canon_low=$low
     if [[ -e $p ]]; then
         [[ -d $p && ! -L $p ]] || return 1
@@ -96,32 +106,44 @@ roots_overlap() {
     fi
     return 1
 }
-validate_agent_roots() {
-    local other rc
-    safe "$codex_dir" || { fail "Use a separate CODEX_HOME"; return 1; }
-    safe "$claude_dir" || { fail "Use a separate CLAUDE_CONFIG_DIR"; return 1; }
-    for other in "$HOME/.gemini" "$HOME/.agents" "$base"; do
-        rc=0; roots_overlap "$codex_dir" "$other" || rc=$?
-        if [[ $rc != 1 ]]; then
-            fail "Use a separate CODEX_HOME"
-            return 1
-        fi
-    done
-    for other in "$HOME/.gemini" "$HOME/.agents" "$base"; do
-        rc=0; roots_overlap "$claude_dir" "$other" || rc=$?
-        if [[ $rc != 1 ]]; then
-            fail "Use a separate CLAUDE_CONFIG_DIR"
-            return 1
-        fi
-    done
-    rc=0; roots_overlap "$codex_dir" "$claude_dir" || rc=$?
-    if [[ $rc != 1 ]]; then
-        if [[ -n ${CODEX_HOME:-} && -z ${CLAUDE_CONFIG_DIR:-} ]]; then
-            fail "Use a separate CODEX_HOME"
-        else
-            fail "Use a separate CLAUDE_CONFIG_DIR"
-        fi
+validate_one_agent_root() {
+    local target=$1 msg=$2 other rc r_low b_low
+    canonical_root_key "$target" || { fail "$msg"; return 1; }
+    r_low=$root_canon_low
+    canonical_root_key "$base" || { fail "$msg"; return 1; }
+    b_low=$root_canon_low
+    # Preserve the ~/.agentkit* namespace reservation (e.g. ~/.agentkit-backup).
+    if [[ $r_low = "$b_low"* ]]; then
+        fail "$msg"
         return 1
+    fi
+    for other in "$HOME/.gemini" "$HOME/.agents" "$base"; do
+        rc=0; roots_overlap "$target" "$other" || rc=$?
+        if [[ $rc != 1 ]]; then
+            fail "$msg"
+            return 1
+        fi
+    done
+    return 0
+}
+validate_agent_roots() {
+    local rc
+    if [[ ${codex_active:-0} = 1 ]]; then
+        validate_one_agent_root "$codex_dir" "Use a separate CODEX_HOME" || return 1
+    fi
+    if [[ ${claude_active:-0} = 1 ]]; then
+        validate_one_agent_root "$claude_dir" "Use a separate CLAUDE_CONFIG_DIR" || return 1
+    fi
+    if [[ ${codex_active:-0} = 1 && ${claude_active:-0} = 1 ]]; then
+        rc=0; roots_overlap "$codex_dir" "$claude_dir" || rc=$?
+        if [[ $rc != 1 ]]; then
+            if [[ -n ${CODEX_HOME:-} && -z ${CLAUDE_CONFIG_DIR:-} ]]; then
+                fail "Use a separate CODEX_HOME"
+            else
+                fail "Use a separate CLAUDE_CONFIG_DIR"
+            fi
+            return 1
+        fi
     fi
     return 0
 }
@@ -713,6 +735,9 @@ apply_changes() {
         p=${paths[i]}
         if [[ ${actions[i]} = WRITE ]]; then
             mkdir -p "$(dirname "$p")"
+            if [[ $op = install ]]; then
+                validate_agent_roots || exit 1
+            fi
             tmp=$(mktemp "$(dirname "$p")/.agentkit.tmp.XXXXXX")
             if [[ ${existed[i]} = 1 ]]; then
                 cp -p "$backup/$i" "$tmp"
@@ -1012,24 +1037,47 @@ render_openai_policy() {
         *) return 1 ;;
     esac
 }
-frontmatter_has_user_invocable_false() {
-    printf %s "$1" | LC_ALL=C awk '
-        BEGIN { found = 0; closed = 0 }
+# Validate user-invocable for Claude Code.
+# Returns: 0 = valid, 2 = unsupported/multiline format, 3 = false conflicts with manual policy.
+claude_check_user_invocable() {
+    local doc=$1 pol=$2
+    printf %s "$doc" | LC_ALL=C awk -v pol="$pol" '
+        BEGIN { closed = 0; in_ui = 0; ui_seen = 0; ui_multiline = 0; ui_inline = "" }
         NR==1 { next }
         closed { next }
-        /^---$/ { closed = 1; next }
-        /^user-invocable:[[:space:]]*/ {
-            v = $0
-            sub(/^user-invocable:[[:space:]]*/, "", v)
-            sub(/[[:space:]]*(#.*)?$/, "", v)
+        /^---$/ { closed = 1; in_ui = 0; next }
+        /^[[:space:]]*(#.*)?$/ { next }
+        /^ / {
+            if (in_ui) ui_multiline = 1
+            next
+        }
+        {
+            in_ui = 0
+            if ($0 ~ /^user-invocable:( |$)/) {
+                ui_seen = 1
+                in_ui = 1
+                v = $0
+                sub(/^user-invocable:[[:space:]]*/, "", v)
+                sub(/[[:space:]]*(#.*)?$/, "", v)
+                ui_inline = v
+            }
+        }
+        END {
+            if (!ui_seen) exit 0
+            if (ui_multiline) exit 2
+            v = ui_inline
             if ((substr(v,1,1)=="\"" && substr(v,length(v),1)=="\"") ||
                 (substr(v,1,1)=="\047" && substr(v,length(v),1)=="\047")) {
                 v = substr(v, 2, length(v)-2)
             }
-            if (tolower(v) == "false") found = 1
-            next
-        }
-        END { exit (found ? 0 : 1) }'
+            low = tolower(v)
+            if (low == "true") exit 0
+            if (low == "false") {
+                if (pol == "manual") exit 3
+                exit 0
+            }
+            exit 2
+        }'
 }
 render_claude_skill_doc() {
     local doc=$1 pol=$2 rest line out= inserted=0
@@ -1254,8 +1302,13 @@ plan_skills() {
                 fail "Skill name '$name' is reserved by Claude Code; rename skills/$name"
                 return
             fi
-            if [[ $pol_mode = manual ]] && frontmatter_has_user_invocable_false "$doc"; then
+            local ui_rc=0
+            claude_check_user_invocable "$doc" "$pol_mode" || ui_rc=$?
+            if [[ $ui_rc = 3 ]]; then
                 fail "Skill '$name' sets user-invocable: false, which conflicts with manual invocation policy in Claude Code; update skills/$name/SKILL.md or config/skill-policies.conf"
+                return
+            elif [[ $ui_rc != 0 ]]; then
+                fail "Skill '$name' uses unsupported or multiline user-invocable value for Claude Code; use a single-line boolean true or false in skills/$name/SKILL.md"
                 return
             fi
             if [[ " $installed_claude_skills " != *" $name "* ]]; then
@@ -1533,12 +1586,11 @@ run() {
     base=$HOME/.agentkit; meta=$base/manifest.tsv; lock=$base/.lock
     codex_dir=${CODEX_HOME:-$HOME/.codex}
     claude_dir=${CLAUDE_CONFIG_DIR:-$HOME/.claude}
-    for tool in git awk shasum stat cat cmp cp mv mkdir rm rmdir mktemp chmod date cut dirname uname ls; do
+    for tool in git awk shasum stat cat cmp cp mv mkdir rm rmdir mktemp chmod date cut dirname uname ls iconv; do
         command -v "$tool" >/dev/null || fail "Install missing $tool"
     done
     [[ $(uname) = Darwin ]] || fail "Use macOS"
     [[ $errors = 0 ]] || exit 1
-    validate_agent_roots || exit 1
     pass "macOS $(uname -m), Bash $BASH_VERSION and required utilities"
     safe "$base/backups/example" && safe "$lock" && [[ ! -e $lock ]] || { fail "Inspect runtime paths and lock"; exit 1; }
     c=0; a=0; l=0
@@ -1580,15 +1632,28 @@ run() {
         installed_claude_skills=$(manifest_skills_for_prefix claude-skills) || { fail "Cannot inspect installed Claude skills"; exit 1; }
         IFS=$'\t' read -r installed_ver installed_branch installed_rev _ <<< "${previous%%$'\n'*}"
         pass "Installed ${previous%%$'\n'*}"
-    elif [[ $op = uninstall ]]; then
+    fi
+    codex_active=0; claude_active=0
+    if [[ $c = 1 || -n ${CODEX_HOME:-} ]] || { [[ $had = 1 ]] && manifest_has_key codex; }; then
+        codex_active=1
+    fi
+    if [[ $l = 1 || -n ${CLAUDE_CONFIG_DIR:-} ]] || { [[ $had = 1 ]] && { manifest_has_key claude || [[ -n $installed_claude_skills ]]; }; }; then
+        claude_active=1
+    fi
+    validate_agent_roots || exit 1
+    if [[ $had = 0 && $op = uninstall ]]; then
         for f in "${files[@]}" "$handoff_helper"; do
             [[ ! -e $base/$f && ! -L $base/$f ]] || { fail "Missing manifest. Recover matching state from $base/backups"; exit 1; }
         done
-        for f in "$codex_dir/AGENTS.md" "$HOME/.gemini/AGENTS.md" "$claude_dir/CLAUDE.md"; do
-            load "$f" && [[ $value != *agentkit:* ]] || { fail "Check missing ownership manifest"; exit 1; }
-        done
+        if [[ $codex_active = 1 || ! -L $codex_dir ]]; then
+            load "$codex_dir/AGENTS.md" && [[ $value != *agentkit:* ]] || { fail "Check missing ownership manifest"; exit 1; }
+        fi
+        load "$HOME/.gemini/AGENTS.md" && [[ $value != *agentkit:* ]] || { fail "Check missing ownership manifest"; exit 1; }
+        if [[ $claude_active = 1 || ! -L $claude_dir ]]; then
+            load "$claude_dir/CLAUDE.md" && [[ $value != *agentkit:* ]] || { fail "Check missing ownership manifest"; exit 1; }
+        fi
         echo "Nothing installed"; return
-    elif [[ $op = doctor ]]; then warn "No installation manifest"; fi
+    elif [[ $had = 0 && $op = doctor ]]; then warn "No installation manifest"; fi
     if [[ $op = install && $c$a$l = 000 && $had = 0 ]]; then warn "No CLI available, skipping installation"; return; fi
     if [[ $op = uninstall || $root = "$base" ]]; then source_ok=0
     elif [[ $op = install && $c$a$l = 000 ]]; then
@@ -1658,14 +1723,18 @@ run() {
         plan_file "$f" "$base/$f" "$core_enabled" "${sources[index]-}"
         index=$((index+1))
     done
+    local helper_enabled=$core_enabled
+    if [[ $no_cli_deselect = 2 ]] && ! manifest_has_key "$handoff_helper"; then
+        helper_enabled=1
+    fi
     helper_source=
-    if [[ $source_ok = 1 && $no_cli_deselect != 2 ]]; then
+    if [[ $source_ok = 1 && ( $no_cli_deselect != 2 || $helper_enabled = 1 ) ]]; then
         load "$root/$handoff_helper" && [[ $present = 1 && -n $value ]] ||
             { fail "Check source $handoff_helper"; exit 1; }
         record_plan_source "$root/$handoff_helper" "$f_digest" "$f_id" || exit 1
         helper_source=$value
     fi
-    plan_file "$handoff_helper" "$base/$handoff_helper" "$core_enabled" "$helper_source"
+    plan_file "$handoff_helper" "$base/$handoff_helper" "$helper_enabled" "$helper_source"
     plan_file codex "$codex_dir/AGENTS.md" "$c"
     plan_file agy "$HOME/.gemini/AGENTS.md" "$a"
     plan_file claude "$claude_dir/CLAUDE.md" "$l"
